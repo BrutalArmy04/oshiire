@@ -412,8 +412,9 @@ An uncertain entry shows an **amber** duplicate banner naming the archived image
 it resembles and the distance. Amber means the numbers could not decide — that
 is the whole point of the band. Compare the two by eye:
 
-- **Already have it** → Reject. The staging file is deleted; the manifest record
-  stays forever so it is never re-downloaded.
+- **Already have it** → Reject. The file moves to `data/rejected/` and is
+  deleted after 7 days; the manifest record stays forever so it is never
+  re-downloaded.
 - **Different image** → treat it like any other entry: tag and Accept.
 
 A **red** banner is the certain band, and shows up in ordinary review too — it

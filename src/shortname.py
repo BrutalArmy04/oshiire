@@ -1171,6 +1171,8 @@ def save_shortname_entry(shortname_path: Path, code: str, full_name: str) -> Non
     _normalize_series_name -- the same rule the readers use -- so a name
     differing only in casing or trailing punctuation updates the existing row
     instead of appending a near-duplicate under a second code."""
+    if not (code or "").strip():
+        raise ValueError(f"The shortname code for {full_name!r} is blank.")
     lines = shortname_path.read_text(encoding="utf-8").splitlines() if shortname_path.exists() else []
     target = _normalize_series_name(full_name)
     new_line = f"{code.strip()} = {full_name.strip()}"
@@ -1230,6 +1232,92 @@ def remove_shortname_entry(shortname_path: Path, full_name: str) -> None:
     tmp_path = shortname_path.with_suffix(shortname_path.suffix + ".tmp")
     tmp_path.write_text("\n".join(survivors) + "\n", encoding="utf-8", newline="")
     fsutil.replace(tmp_path, shortname_path)
+
+
+def shortname_code_problem(code: str) -> Optional[str]:
+    """Why `code` can't be used, or None. It is one line of the shortname file and
+    ends up in filenames (`_CODE`)."""
+    code = (code or "").strip()
+    if not code:
+        return "Type a code first."
+    if code.startswith("#") or "=" in code or any(
+            ch in _INVALID_FOLDER_CHARS or ord(ch) < 32 for ch in code):
+        return f"A code can't start with # or contain = or any of {_INVALID_FOLDER_CHARS}."
+    return None
+
+
+def shortname_line(shortname_path: Path, full_name: str) -> Optional[str]:
+    """The line save_shortname_entry would replace for `full_name`, or None."""
+    if not shortname_path.exists():
+        return None
+    target = _normalize_series_name(full_name)
+    for line in shortname_path.read_text(encoding="utf-8").splitlines():
+        parsed = _parse_shortname_line(line)
+        if parsed is not None and _normalize_series_name(parsed[1]) == target:
+            return line
+    return None
+
+
+def revert_shortname_entry(shortname_path: Path, code: str, full_name: str,
+                           prior_line: Optional[str], existed_before: bool) -> bool:
+    """Take back one save_shortname_entry and nothing else: put `prior_line` back,
+    or drop the line it added. False, with the file untouched, when the line is
+    no longer the one that was saved."""
+    saved = (code.strip(), full_name.strip())
+    lines = shortname_path.read_text(encoding="utf-8").splitlines() if shortname_path.exists() else []
+    at = next((i for i, line in enumerate(lines) if _parse_shortname_line(line) == saved), None)
+    if at is None:
+        return False
+    lines[at:at + 1] = [] if prior_line is None else [prior_line]
+    if not lines and not existed_before:
+        shortname_path.unlink()
+        return True
+    tmp_path = shortname_path.with_suffix(shortname_path.suffix + ".tmp")
+    tmp_path.write_text("".join(line + "\n" for line in lines), encoding="utf-8", newline="")
+    fsutil.replace(tmp_path, shortname_path)
+    return True
+
+
+class ArchiveUnavailable(Exception):
+    """A folder couldn't be made in the archive; the text says why."""
+
+
+def make_archive_folder(archive_dir: Optional[Path], rel: str) -> list:
+    """Create `rel` under the archive and return the folders that had to be made,
+    outermost first. Never creates the archive root itself: a missing root means
+    the drive isn't mounted, and a folder made there would be a fake archive."""
+    if archive_dir is None:
+        raise ArchiveUnavailable("ARCHIVE_DIR isn't set")
+    try:
+        reachable = archive_dir.is_dir()
+    except OSError:
+        reachable = False
+    if not reachable:
+        raise ArchiveUnavailable(f"the archive folder isn't reachable ({archive_dir})")
+    parts = str(rel).replace("\\", "/").split("/")
+    if any(part in ("", ".", "..") or ":" in part for part in parts):
+        raise ArchiveUnavailable(f"{rel!r} isn't a folder inside the archive")
+    made, here = [], archive_dir
+    try:
+        for part in parts:
+            here = here / part
+            if not here.is_dir():
+                here.mkdir()
+                made.append(here)
+    except OSError as exc:
+        remove_empty_folders(made)
+        raise ArchiveUnavailable(str(exc)) from exc
+    return made
+
+
+def remove_empty_folders(folders) -> None:
+    """Remove folders make_archive_folder made, innermost first. One that holds
+    anything stays."""
+    for folder in reversed(list(folders)):
+        try:
+            Path(folder).rmdir()
+        except OSError:
+            pass
 
 
 def undo_shortname_write(path: Path, existed_before: bool, snapshot: Optional[str]) -> None:

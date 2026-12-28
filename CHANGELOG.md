@@ -14,8 +14,26 @@ All notable changes to Oshiire are listed here. The format follows
 - Galleries that Reddit sends collapsed are now read. Before, Ingest reported a gallery parse error for them on every run, and Backfill recorded them as having no images. Ingest picks up the ones it skipped on its next run.
 - Backfill now finds images placed or linked in the body of a text post, with or without a caption.
 - Backfill records a gallery it can't read in full as `gallery_parse_error`, imports none of it, and never treats it as safe to unsave.
+- Review and Resolve no longer act on the wrong image when a page is out of date, for example with two tabs open or after a double click. Nothing is changed, the page shows the current image, and it says why. They also refuse to change anything while a job is running.
+- Cancelling an accept now saves nothing, at any step. Before, "remember this subreddit" was saved as soon as you answered it.
+- Ticking "File as Known Series" can no longer accept an image without applying it. Review stays on the image, keeps what you typed and says what to fix. If no code can be made from the name, for example a Japanese one, it asks you for one.
+- "All reviewed" now appears only when nothing is waiting.
+- If a file can't be moved or the manifest can't be saved, a reject or an undo is taken back completely, so the file and the manifest always agree.
+- A normal Accept clears an older filing choice for that image, including "Unknown Sauce".
+- Undo takes back only its own change to your settings files. Changes you made since are kept.
+- Resolve: picking or saving a shortname for a series marked "no folder yet" now clears the flag. Before, the image came straight back.
+- Resolve: while it asks whether to remember an alternate name, the other buttons are off, so the answer can't apply to a different image.
+- The "Check my whole saved list" box no longer stays on screen when the Ingest button is gone, and can't be changed during a run.
+
+### Changed
+- Reject moves the image to `data/rejected/` instead of deleting it. Images rejected more than 7 days ago are deleted when Oshiire starts.
+- Undo in Review goes back through your last 20 accepts and rejects, and the skips between them, even after a restart.
+- Skipped images come back after the ones you haven't seen yet, and the end of the queue offers "Review skipped images".
+- Creating a series or character, or giving one its own folder, also creates the folder in your archive. If the archive can't be reached, Manage saves the setting and says the folder wasn't created; Resolve changes nothing.
 
 ### Added
+- Resolve lists images whose folder doesn't exist yet, with a "Create folder" button.
+- When Ingest finds nothing new, its result offers "Check my whole saved list".
 - "Check my whole saved list" on the Ingest page (`python src/ingest.py --full`) goes through the whole list instead of stopping at posts you already have. If an interruption before this version may have left gaps, run it once.
 - Whenever Ingest goes through the whole list, it also tries failed downloads again. Failed gallery images recorded before this version can't be retried and are named in the log.
 - `python src/backfill.py --ids ID [ID ...]` fetches specific posts again. Use it for posts an earlier Backfill logged as `no_image` or `gallery_no_images`; `--retry-failed` doesn't cover those.

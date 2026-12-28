@@ -281,6 +281,7 @@ def plan_moves(manifest: dict, layout: dict, shortname_entries: list, archive_di
                 "note": f"missing_directory: {result.dest_dir}/ does not exist under ARCHIVE_DIR",
                 "flag_reason": "missing_directory",
                 "flag_detail": f"Destination directory '{result.dest_dir}' does not exist under ARCHIVE_DIR",
+                "dest_dir": result.dest_dir,
             })
             continue
 

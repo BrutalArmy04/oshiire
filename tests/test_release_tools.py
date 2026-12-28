@@ -161,7 +161,8 @@ class TreeScanTest(unittest.TestCase):
                "data/archive_index.db-wal", "data/oshiire.log", "data/oshiire.lock",
                "data/jobs.log", "data/jobs.prev.log", "data/run.lock",
                "data/thumbs/a.jpg", "data/backfill/state.json", "data/saved_posts.csv",
-               "data/unsave_list.json", "data/walk_unfinished.json", "runtime/Lib/.env", "docs/config.env"]
+               "data/unsave_list.json", "data/walk_unfinished.json",
+               "data/undo.json", "data/rejected/t3_x.jpg", "runtime/Lib/.env", "docs/config.env"]
         for rel in bad:
             self.touch(rel)
         found = "\n".join(br.scan_tree(self.top, "linux"))

@@ -15,6 +15,10 @@ and, depending on status:
                                            entries only have image_index)
     skip_reason                          (status == "skipped")
     reason                               (status in {"download_failed", "error"})
+    rejected_at                          (status == "rejected" in Review; when, so
+                                           the kept file can expire)
+`image_url` is also kept on a gallery image that is `download_failed`, so a full
+walk can retry it.
 skip_reason and reason are distinct fields -- never interchangeable.
 """
 import json

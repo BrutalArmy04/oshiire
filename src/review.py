@@ -18,6 +18,7 @@ import threading
 import time
 import warnings
 from collections import namedtuple
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from urllib.parse import quote
@@ -60,8 +61,11 @@ import sync
 import resolve
 import history
 from hash_index import DEFAULT_DB
+import undolog
 from manifest import display_permalink, load_manifest, save_manifest
+from resolve import ui_lock
 from tagger import (
+    SUBREDDIT_MAP_PATH,
     normalize_subreddit,
     read_subreddit_map,
     remove_subreddit_map_entry,
@@ -78,15 +82,18 @@ from imagemeta import (
     warm_image_meta,
 )
 from shortname import (
+    LAYOUT_PATH,
+    ArchiveUnavailable,
+    canonicalize_series,
     create_series,
     franchise_folder_and_def,
     is_alias_dismissed,
     is_group_routed,
-    load_layout,
     load_shortname_map,
     load_series_aliases,
     load_wallpaper_rules,
     lookup_ci,
+    make_archive_folder,
     match_shortname,
     merge_character,
     normalize_name_key,
@@ -104,13 +111,13 @@ from shortname import (
     save_character_alias_dismissal,
     save_character_group_route,
     save_franchise_alias,
-    save_layout,
     save_series_alias,
     propose_shortname_code,
     save_shortname_entry,
     find_shortname_collision,
+    shortname_code_problem,
+    shortname_line,
     verify_shortname_entry,
-    undo_shortname_write,
 )
 
 # The heavy imports (gradio + the pipeline modules) are done; everything below
@@ -695,13 +702,25 @@ def job_result(job, outcome, counts=None):
     raise ValueError(f"unknown job {job!r}")
 
 
-manifest = load_manifest()
-queue = sorted(
-    (post_id for post_id, entry in manifest.items() if entry.get("status") == WAITING_STATUS),
-    key=lambda post_id: manifest[post_id].get("fetched_at", ""),
-)
+# The same objects Resolve works on, refreshed in place (see resolve.load_shared).
+manifest = resolve.manifest
+
+
+def _waiting_keys():
+    return sorted(
+        (post_id for post_id, entry in manifest.items() if entry.get("status") == WAITING_STATUS),
+        key=lambda post_id: manifest[post_id].get("fetched_at", ""),
+    )
+
+
+queue = _waiting_keys()
 current_index = 0
-last_action = None  # None, or a dict describing the most recent Skip/Reject/Accept
+# Keys skipped since the app opened and still waiting, oldest skip first. Review
+# shows them after everything not seen yet.
+skipped = []
+# The steps Undo can take back, kept in data/undo.json.
+undo_history = undolog.UndoHistory()  # None, or a dict describing the most recent Skip/Reject/Accept
+_panel_serial = 0  # a new number for every confirm panel opened; part of page_token
 pending_accept = None  # None, or the parsed values awaiting a map_prompt choice
 
 # Set by _reload_after_job when a job rewrote the manifest; _review_open consumes
@@ -716,8 +735,8 @@ _external_dirty = False
 # cancellable job). Cleared at the start of each backfill run.
 _backfill_cancel = threading.Event()
 
-layout = load_layout()
-shortname_entries = load_shortname_map(layout)
+layout = resolve.layout
+shortname_entries = resolve.shortname_entries
 wallpaper_rules = load_wallpaper_rules(layout)
 
 # Duplicate-detection setup. ARCHIVE_DIR is read softly (not via
@@ -835,7 +854,7 @@ else:
 # flags it the reviewer is several screens away from the image that would tell
 # them which character it is. Still two clicks -- the panel only opens for a
 # name that resolves to nothing, and "just this once" writes nothing.
-series_aliases = load_series_aliases()
+series_aliases = resolve.series_aliases
 startup_timing.mark("archive check")
 
 
@@ -843,6 +862,110 @@ def _current_entry():
     if current_index < len(queue):
         return manifest[queue[current_index]]
     return None
+
+
+def _is_waiting(key):
+    return (manifest.get(key) or {}).get("status") == WAITING_STATUS
+
+
+def _settle_cursor():
+    """Pass over anything at the cursor that is no longer waiting (Resolve or a
+    file edit decided it), and drop a confirm panel that belongs to another image."""
+    while current_index < len(queue) and not _is_waiting(queue[current_index]):
+        del queue[current_index]
+    if pending_accept is not None and queue[current_index:current_index + 1] != [pending_accept["post_id"]]:
+        _cancel_pending_accept()
+
+
+def _rebuild_queue(first=None):
+    """The whole queue again: `first` if given and still waiting, then images not
+    seen yet, then the skipped ones in the order they were skipped."""
+    global current_index
+    waiting = _waiting_keys()
+    skipped[:] = [key for key in skipped if _is_waiting(key)]
+    later = set(skipped)
+    queue[:] = [key for key in waiting if key not in later] + skipped
+    if first in queue:
+        queue.remove(first)
+        queue.insert(0, first)
+    current_index = 0
+
+
+def _requeue_skipped():
+    """Move the skipped images already passed to the end of the queue. The image
+    on screen stays, unless there was none. Returns whether anything moved."""
+    global current_index
+    passed = [key for key in queue[:current_index] if _is_waiting(key)]
+    if not passed:
+        return False
+    done = [key for key in queue[:current_index] if not _is_waiting(key)]
+    queue[:] = done + queue[current_index:] + passed
+    current_index = len(done)
+    return True
+
+
+def _bring_back(key):
+    """Make `key` the current image again, after an undo."""
+    global current_index
+    if key in skipped:
+        skipped.remove(key)
+    if key in queue:
+        at = queue.index(key)
+        del queue[at]
+        if at < current_index:
+            current_index -= 1
+    queue.insert(current_index, key)
+
+
+def page_token():
+    """What Review is showing, as one string: the image, the open confirm panel and
+    the undo step. The page keeps it in the browser and sends it with every click;
+    one that no longer matches is refused (see _on_page)."""
+    key = queue[current_index] if current_index < len(queue) else ""
+    panel = pending_accept["serial"] if pending_accept is not None else 0
+    return f"{key}|{panel}|{undo_history.last_id()}"
+
+
+def _locked(fn):
+    """Run `fn` with ui_lock held: nothing on Review or Resolve changes meanwhile."""
+    def locked(*args, **kwargs):
+        with ui_lock:
+            return fn(*args, **kwargs)
+    locked.__name__, locked.__doc__ = fn.__name__, fn.__doc__
+    return locked
+
+
+def _on_page(fn):
+    """Decorator for every Review button that changes something. Adds a last
+    argument, the page's own token, and runs the handler only if that is still
+    what Review is showing and no job is running. Otherwise nothing changes: the
+    page is repainted with the current image and the reason."""
+    @_locked
+    def handler(*args):
+        *values, page = args
+        busy = jobs.page_refusal()
+        if busy:
+            return {**{c: gr.skip() for c in outputs}, header_md: _header_text(busy)}
+        try:
+            _refresh_if_changed()
+        except (OSError, ValueError, SystemExit) as exc:
+            return _render_current(f"A file couldn't be read, so nothing was changed: {exc}")
+        _settle_cursor()
+        if page != page_token():
+            return _render_current(resolve.STALE_PAGE)
+        return fn(*values)
+    handler.__name__, handler.__doc__ = fn.__name__, fn.__doc__
+    return handler
+
+
+def _refresh_if_changed():
+    """Re-read the files if something outside the app changed them, keeping the
+    image on screen where it is if it is still waiting."""
+    global wallpaper_rules
+    shown = queue[current_index] if current_index < len(queue) else None
+    if resolve.refresh_if_changed():
+        wallpaper_rules = load_wallpaper_rules(layout)
+        _rebuild_queue(first=shown)
 
 
 def _snapshot(entry):
@@ -1123,9 +1246,30 @@ def _undo_button():
         return gr.update(value="Cancel pending accept", interactive=True, elem_classes=["undo-cancel"])
     # Explicit empty list, not omitted: without it the amber class sticks after
     # the confirm panel closes.
-    return gr.update(value="Undo last action", interactive=last_action is not None, elem_classes=[])
+    return gr.update(value="Undo last action", interactive=undo_history.last() is not None, elem_classes=[])
 
 
+def _end_text():
+    """The end of the queue: what is still waiting, if anything."""
+    waiting = _waiting_count()
+    n = sum(1 for key in skipped if _is_waiting(key))
+    if not waiting:
+        return "All reviewed — nothing left in the queue."
+    if n == waiting:
+        return (f"You've reached the end. {n:,} skipped {'image is' if n == 1 else 'images are'} "
+                "still waiting.")
+    return f"You've reached the end. {waiting:,} {'image is' if waiting == 1 else 'images are'} still waiting."
+
+
+def _header_text(status=""):
+    if current_index < len(queue):
+        text = f"Reviewing {current_index + 1} of {len(queue)}"
+    else:
+        text = _end_text()
+    return f"{text} — {status}" if status else text
+
+
+@_locked
 def _render_current(status=""):
     """Return a FULL repaint as {component: value}.
 
@@ -1143,10 +1287,22 @@ def _render_current(status=""):
     gr.Blocks()` block far below. They resolve at CALL time, which is always
     after that block has executed, so defining this function first is fine.
     """
+    _settle_cursor()
     entry = _current_entry()
     if entry is None:
+        waiting = _waiting_count()
+        only_skipped = waiting == sum(1 for key in skipped if _is_waiting(key))
         return {
-            header_md: status or "All reviewed — nothing left in the queue.",
+            page_box: page_token(),
+            end_row: gr.update(elem_classes=[] if waiting or undo_history.last() else ["page-hidden"]),
+            review_skipped_btn: gr.update(
+                value="Review skipped images" if only_skipped else "Review waiting images",
+                elem_classes=[] if waiting else ["page-hidden"]),
+            end_undo_btn: _undo_button(),
+            code_group: gr.update(elem_classes=["page-hidden"]),
+            code_md: "",
+            code_box: "",
+            header_md: _header_text(status),
             review_group: gr.update(visible=False),
             image: None,
             title_md: "",
@@ -1175,9 +1331,7 @@ def _render_current(status=""):
             char_alias_dropdown: gr.update(choices=[], value=None),
         }
 
-    header = f"Reviewing {current_index + 1} of {len(queue)}"
-    if status:
-        header = f"{header} — {status}"
+    header = _header_text(status)
     # Locals are named *_text / *_update, never after a component: the dict
     # below keys on the component objects, so a local of the same name would
     # shadow one and the key would silently become a plain string.
@@ -1203,13 +1357,30 @@ def _render_current(status=""):
     wallpaper_value = entry.get("wallpaper", "none")
     known_series_value = entry.get("archive_override") == "known_series"
     oc_value = entry.get("archive_override") == "artist_original"
+    pending = pending_accept or {}
+    typed = pending.get("parsed")
+    if typed:
+        # Keep the textboxes showing what the user just typed (not the stale
+        # pre-edit entry values _render_current() would otherwise re-render).
+        character_text = "\n".join(typed["characters"])
+        franchise_text = "\n".join(typed["franchise"])
+        crossover_value = typed["crossover"]
+        same_series_group_value = typed["same_series_group"]
+        wallpaper_value = typed["wallpaper"]
+        known_series_value = typed["known_series"]
+        oc_value = typed["is_oc"]
+    code_open = pending.get("stage") == "code"
+    map_open = pending.get("stage") == "subreddit"
 
     # Hash/dims are normally already cached by the launch warm-up; this covers
     # an entry whose file appeared since (e.g. restored by Undo). Only write
     # the manifest when something was actually computed.
     if not (entry.get("phash") and entry.get("phash_bits") == hash_size * hash_size):
-        if ensure_image_meta(entry, hash_size):
-            save_manifest(manifest)
+        if ensure_image_meta(entry, hash_size) and jobs.page_refusal() is None:
+            try:
+                save_manifest(manifest)
+            except OSError as exc:  # only a cached hash; the next save carries it
+                print(f"  warning: couldn't save the image hash: {exc}")
     suggested = suggest_wallpaper(entry.get("width"), entry.get("height"), wallpaper_rules)
     try:
         dup_group_update, dup_text, dup_thumb, dup_action = _duplicate_banner(
@@ -1224,6 +1395,13 @@ def _render_current(status=""):
         dup_action = gr.update(visible=False)
 
     return {
+        page_box: page_token(),
+        end_row: gr.update(elem_classes=["page-hidden"]),
+        review_skipped_btn: gr.update(elem_classes=["page-hidden"]),
+        end_undo_btn: _undo_button(),
+        code_group: gr.update(elem_classes=["confirm-panel"] if code_open else ["page-hidden"]),
+        code_md: pending["code_prompt"] if code_open else "",
+        code_box: pending["code_typed"] if code_open else "",
         header_md: header,
         review_group: gr.update(visible=True),
         image: image_path,
@@ -1235,9 +1413,11 @@ def _render_current(status=""):
         same_series_group_box: same_series_group_value,
         wallpaper_box: gr.update(choices=_wallpaper_choices(suggested), value=wallpaper_value),
         undo_btn: _undo_button(),
-        map_prompt_group: gr.update(visible=False, elem_classes=[]),
-        map_prompt_md: "",
-        map_prompt_radio: gr.update(choices=[], value=None),
+        map_prompt_group: gr.update(visible=map_open, elem_classes=["confirm-panel"] if map_open else []),
+        map_prompt_md: (f"r/{pending['subreddit']} isn't mapped yet. Remember this for future posts?"
+                        if map_open else ""),
+        map_prompt_radio: gr.update(choices=pending["map_choices"] if map_open else [],
+                                    value="once" if map_open else None),
         skip_btn: gr.update(interactive=pending_accept is None),
         reject_btn: gr.update(interactive=pending_accept is None),
         accept_btn: gr.update(interactive=pending_accept is None),
@@ -1342,10 +1522,13 @@ def _nav_home():
     return _nav_to("home")
 
 
-def _nav_home_from_review():
+@_locked
+def _nav_home_from_review(page=None):
     """Review's Back button: leaving Review abandons any open accept
     confirmation exactly as Cancel would, then goes home."""
-    _cancel_pending_accept()
+    # A page that is out of date must not cancel another page's question.
+    if page is None or page == page_token():
+        _cancel_pending_accept()
     return _nav_to("home")
 
 
@@ -1735,8 +1918,10 @@ def _reset_job_common(run_label):
 
 def _reset_ingest():
     # + hide the nothing-new "Free up space" button and untick the full-list box.
+    # The box also comes back into view, enabled, and "Check my whole saved list" hides.
     return _reset_job_common("Fetch new saves") + (
-        gr.update(elem_classes=["page-hidden"]), gr.update(value=False))
+        gr.update(elem_classes=["page-hidden"]), gr.update(elem_classes=["page-hidden"]),
+        gr.update(value=False, interactive=True, elem_classes=[]))
 
 
 def _reset_archive_dryrun():
@@ -1777,6 +1962,7 @@ def _reset_unsave():
 # functions resolve those names at CALL time, which is always after the block
 # has run -- so defining them up here is fine.
 # --------------------------------------------------------------------------- #
+@_locked
 def _reload_from_disk():
     """Re-read every piece of state review derives from disk at import, IN PLACE
     where handler closures hold the reference (the `manifest` dict, the `queue`
@@ -1792,21 +1978,10 @@ def _reload_from_disk():
     `indexed_paths`) are deliberately NOT rebuilt: they are read once at launch
     and no page writes the archive index, so they stay as they were until the
     app restarts (the same cache the pre-Phase-B reload left stale)."""
-    global shortname_entries, wallpaper_rules, series_aliases
-    global current_index, last_action, pending_accept, _review_stale
-    manifest.clear()
-    manifest.update(load_manifest())
-    layout.clear()
-    layout.update(load_layout())
-    shortname_entries = load_shortname_map(layout)
+    global wallpaper_rules, pending_accept, _review_stale
+    resolve.load_shared()
     wallpaper_rules = load_wallpaper_rules(layout)
-    series_aliases = load_series_aliases()
-    queue[:] = sorted(
-        (post_id for post_id, entry in manifest.items() if entry.get("status") == "pending_review"),
-        key=lambda post_id: manifest[post_id].get("fetched_at", ""),
-    )
-    current_index = 0
-    last_action = None
+    _rebuild_queue()
     pending_accept = None
     _review_stale = True
 
@@ -1828,15 +2003,21 @@ def _ensure_fresh():
         _reload_from_disk()
 
 
-def _review_open():
+@_locked
+def _review_open(page=None):
     """Chained after the Review menu button. Repaint only if a job invalidated
     the queue since it was last shown; otherwise skip every output so opening
     Review stays cheap and never clobbers in-progress edits."""
+    # Images skipped earlier come round again after the ones not seen yet; that can
+    # change the count, or bring one up when Review had reached its end. `page` is
+    # what this browser page still shows, which another page may have moved past.
     global _review_stale
-    if _review_stale:
+    moved = _requeue_skipped()
+    if _review_stale or (page is not None and page != page_token()):
         _review_stale = False
         return _render_current()
-    return {c: gr.skip() for c in outputs}
+    unchanged = {c: gr.skip() for c in outputs}
+    return {**unchanged, header_md: _header_text()} if moved else unchanged
 
 
 _MENU_BUTTONS = None  # all eight menu buttons; bound once the Blocks block runs
@@ -2004,10 +2185,14 @@ def _job_stream(steps, *, run_btn, run_label, back_btn, status_md, log_box,
     Review's next save would wipe those entries. So the reload runs on success,
     failure AND cancel -- and once more in `finally` for the browser-gone /
     exception path -- before the lock is released."""
-    if pending_accept is not None:
+    # Under ui_lock, so a job can't start halfway through a Review or Resolve action.
+    with ui_lock:
+        confirming = pending_accept is not None
+        started = not confirming and jobs.try_start(name)
+    if confirming:
         yield {status_md: "Finish or cancel the open confirmation in Review first."}
         return
-    if not jobs.try_start(name):
+    if not started:
         yield {status_md: f"⏳ “{_job_display(jobs.running())}” is already running. One job at a time."}
         return
 
@@ -2019,7 +2204,8 @@ def _job_stream(steps, *, run_btn, run_label, back_btn, status_md, log_box,
         if cancellable:
             _backfill_cancel.clear()
         first = {
-            run_btn: gr.update(interactive=False, value="Running…"),
+            # visible: a finished run hid it, and "Check my whole saved list" starts from there.
+            run_btn: gr.update(visible=True, interactive=False, value="Running…"),
             back_btn: gr.update(interactive=False),
             status_md: "",
             log_box: "",
@@ -2137,16 +2323,26 @@ def _job_stream(steps, *, run_btn, run_label, back_btn, status_md, log_box,
             jobs.finish()
 
 
-def _ingest_result_extra(outcome, res):
+def _ingest_result_extra(outcome, res, whole_list=False):
     """Ingest's result shows a 'Free up space' button when the run found nothing
     new -- a full saved listing is the usual cause. That is exactly the ingest
     success whose job_result offers no next-step button (seal, no next_label)."""
     nothing_new = outcome == "success" and res.seal and not res.next_label
-    return {ingest_freeup_btn: gr.update(
-        elem_classes=[] if nothing_new else ["page-hidden"])}
+    # "Check my whole saved list" too, unless this run already went through all of it.
+    return {
+        ingest_freeup_btn: gr.update(elem_classes=[] if nothing_new else ["page-hidden"]),
+        ingest_whole_btn: gr.update(
+            elem_classes=[] if nothing_new and not whole_list else ["page-hidden"]),
+    }
+
+
+def on_ingest_whole_list():
+    """The nothing-new result's button: the same run with the box ticked."""
+    yield from on_ingest_run(True)
 
 
 def on_ingest_run(full=False):
+    whole_list = bool(full) or jobs.full_walk_due()
     yield from _job_stream(
         jobs.ingest_steps(full=bool(full)),
         run_btn=ingest_run_btn, run_label="Fetch new saves",
@@ -2155,9 +2351,12 @@ def on_ingest_run(full=False):
         result_group=ingest_result_group, seal_html=ingest_seal,
         result_text=ingest_result_text, primary_btn=ingest_primary_btn,
         log_acc=ingest_log_acc,
-        extra_running={ingest_freeup_btn: gr.update(elem_classes=["page-hidden"])},
-        extra_done=lambda ok: {ingest_full_chk: gr.update(value=False)},
-        extra_result=_ingest_result_extra,
+        extra_running={ingest_freeup_btn: gr.update(elem_classes=["page-hidden"]),
+                       ingest_whole_btn: gr.update(elem_classes=["page-hidden"]),
+                       ingest_full_chk: gr.update(value=bool(full), interactive=False, elem_classes=[])},
+        # Hidden together with the run button; _reset_ingest brings both back.
+        extra_done=lambda ok: {ingest_full_chk: gr.update(value=False, elem_classes=["page-hidden"])},
+        extra_result=partial(_ingest_result_extra, whole_list=whole_list),
     )
 
 
@@ -2445,55 +2644,98 @@ def on_archive_apply_run(checked):
     )
 
 
+def _decided(key):
+    """The image just accepted or rejected leaves the skipped list; go to the next."""
+    global current_index
+    if key in skipped:
+        skipped.remove(key)
+    current_index = queue.index(key) + 1 if key in queue else current_index
+
+
+_UNDO_NOT_SAVED = "Undo for this won't survive closing Oshiire: its history couldn't be saved."
+
+
+@_on_page
 def on_skip():
-    global current_index, last_action, pending_accept
+    global current_index, pending_accept
     pending_accept = None
-    entry = _current_entry()
-    if entry is not None:
-        last_action = {"type": "skip", "index": current_index}
+    if _current_entry() is not None:
+        key = queue[current_index]
+        if key in skipped:
+            skipped.remove(key)
+        skipped.append(key)
+        undo_history.push({"type": "skip", "key": key})
         current_index += 1
     return _render_current()
 
 
-def on_reject(status=""):
-    global current_index, last_action, pending_accept
+def _reject(status=""):
+    """Move the file to the rejected folder, then record it. Either both happen or
+    neither: if the save fails the file goes back. (A crash in between is put
+    right at the next start, see undolog.tidy_rejected.)"""
+    global pending_accept
     pending_accept = None
     entry = _current_entry()
     if entry is None:
         return _render_current()
 
+    key = queue[current_index]
     prior = _snapshot(entry)
     local_path = Path(entry["local_path"])
-    file_bytes = local_path.read_bytes() if local_path.exists() else None
+    kept = undolog.rejected_path(key, local_path)
 
     # Hash BEFORE deleting: this is the last moment the file exists, and
     # without a stored hash a rejected entry can never take part in duplicate
     # detection again (its file is gone for good).
     ensure_image_meta(entry, hash_size)
 
+    had_file = local_path.exists()
+    try:
+        if had_file:
+            undolog.move_file(local_path, kept)
+    except OSError as exc:
+        return _render_current(f"Not rejected, nothing was changed: the file couldn't be moved ({exc}).")
+    before = dict(entry)
     entry["status"] = "rejected"
-    save_manifest(manifest)
-    if local_path.exists():
-        local_path.unlink()
+    entry["rejected_at"] = datetime.now(timezone.utc).isoformat()
+    try:
+        save_manifest(manifest)
+    except OSError as exc:
+        entry.clear()
+        entry.update(before)
+        return _render_current(
+            f"Not rejected: the manifest couldn't be saved ({exc}). " + _move_back(had_file, kept, local_path))
 
-    last_action = {
-        "type": "reject",
-        "index": current_index,
-        "post_id": queue[current_index],
-        "prior": prior,
-        "file_bytes": file_bytes,
-        "local_path": str(local_path),
-    }
-    current_index += 1
+    if not undo_history.push({"type": "reject", "key": key, "prior": prior}):
+        status = f"{status} {_UNDO_NOT_SAVED}".strip()
+    _decided(key)
     return _render_current(status)
 
 
+def _move_back(moved, here, there):
+    """After a failed save, return the file to where the manifest says it is."""
+    if not moved:
+        return "Nothing was changed."
+    try:
+        undolog.move_file(here, there)
+    except OSError as exc:
+        return (f"Its file is at {here} and couldn't be moved back ({exc}); "
+                "Oshiire does that the next time it starts.")
+    return "Nothing was changed."
+
+
+@_on_page
+def on_reject():
+    return _reject()
+
+
+@_on_page
 def on_reject_duplicate():
     """The banner's one-click reject. Deliberately just on_reject with a
     confirmation message: the decision ("this copy goes, the other stays") is
     identical to a normal Reject, so it must not grow a second code path --
     undo, hash-before-delete and queue advance all come along unchanged."""
-    return on_reject("Rejected as a duplicate — the other copy is kept.")
+    return _reject("Rejected as a duplicate — the other copy is kept.")
 
 
 def _alias_stage_open():
@@ -2735,7 +2977,34 @@ def _character_alias_panel(characters, franchise, crossover, same_series_group,
     return render
 
 
-def _finalize_accept(entry, parsed, map_write, post_id, index, layout_snapshot=None):
+def _save_answers(pending):
+    """Write what the confirm panels were told to remember, and return the records
+    that let Undo take back exactly that. Nothing is written before this."""
+    edits = []
+    if pending["map_answer"] and not subreddit_is_mapped(pending["subreddit"]):
+        save_subreddit_map_entry(pending["subreddit"], *pending["map_answer"])
+        edits.append({"op": "subreddit", "subreddit": pending["subreddit"],
+                      "value": read_subreddit_map()[normalize_subreddit(pending["subreddit"])]})
+    if pending["code"]:
+        path, code, full = Path(layout["shortname_file"]), pending["code"], pending["code_for"]
+        edits.append({"op": "shortname", "path": str(path), "code": code, "full": full,
+                      "prior_line": shortname_line(path, full), "existed": path.exists()})
+        save_shortname_entry(path, code, full)
+        if not verify_shortname_entry(path, code, full):
+            raise OSError("the shortname save didn't persist to disk")
+        _refresh_shortname_entries()
+    if pending["alias_answer"]:
+        # Deep copy of layout.json taken BEFORE a character alias was learned,
+        # or None when none was. Undo restores it wholesale, same as resolve.py.
+        before = copy.deepcopy(layout)
+        pending["alias_answer"]()
+        edit = undolog.layout_edit(before, layout)
+        if edit:
+            edits.append(edit)
+    return edits
+
+
+def _finalize_accept(pending):
     """Commit an accept. `post_id`/`index` identify the entry being accepted and
     are CAPTURED BY THE CALLER at the moment Accept was pressed -- never
     re-read from `current_index` here.
@@ -2744,8 +3013,41 @@ def _finalize_accept(entry, parsed, map_write, post_id, index, layout_snapshot=N
     event than the one that read the entry: sampling the global position at
     commit time can pair the entry actually mutated with a different entry's
     id, and Undo would then write one image's snapshot onto another.
+
+    The remembered answers and the entry are saved as a unit: if one save fails,
+    the earlier ones are put back and the image stays, with what was typed.
     """
-    global current_index, last_action, shortname_entries
+    global pending_accept
+    pending_accept = None
+    parsed, post_id = pending["parsed"], pending["post_id"]
+    entry = manifest[post_id]
+    before, layout_before = dict(entry), copy.deepcopy(layout)
+    backup = undolog.FileBackup([SUBREDDIT_MAP_PATH, Path(layout["shortname_file"]), LAYOUT_PATH])
+    try:
+        edits = _save_answers(pending)
+        _apply_parsed(entry, parsed)
+        entry["status"] = "approved"
+        save_manifest(manifest)
+    except (OSError, ValueError) as exc:
+        entry.clear()
+        entry.update(before)
+        resolve._roll_back(backup, layout_before)
+        return _character_alias_panel(
+            parsed["characters"], parsed["franchise"], parsed["crossover"],
+            parsed["same_series_group"], parsed["wallpaper"],
+            parsed["known_series"], parsed["is_oc"],
+            status=f"Not accepted, nothing was saved: {exc}",
+        )
+
+    saved = undo_history.push({"type": "accept", "key": post_id, "prior": parsed["prior"], "edits": edits})
+    # Resume after the entry that was just accepted, which is not necessarily
+    # "one past wherever the cursor happens to be" on the deferred path.
+    _decided(post_id)
+    return _render_current("" if saved else _UNDO_NOT_SAVED)
+
+
+def _apply_parsed(entry, parsed):
+    """Put the reviewer's answers on the entry."""
     if parsed["edited"]:
         entry["guess_source"] = "manual"
     entry["character_guess"] = parsed["characters"]
@@ -2753,69 +3055,94 @@ def _finalize_accept(entry, parsed, map_write, post_id, index, layout_snapshot=N
     entry["crossover"] = parsed["crossover"]
     entry["same_series_group"] = parsed["same_series_group"]
     entry["wallpaper"] = parsed["wallpaper"]
-
-    shortname_write = None
-    status = ""
     if parsed["is_oc"]:
         # Human-asserted OC wins over the Known Series checkbox; routes to
         # Others/Artist's Original regardless of character/franchise fields.
         entry["archive_override"] = "artist_original"
     elif parsed["known_series"]:
-        primary_franchise = parsed["franchise"][0] if parsed["franchise"] else None
-        code = match_shortname(primary_franchise, shortname_entries, series_aliases) if primary_franchise else None
-        if primary_franchise and not code:
-            shortname_path = Path(layout["shortname_file"])
-            proposed = propose_shortname_code(primary_franchise, shortname_entries)
-            collision = find_shortname_collision(shortname_path, proposed, primary_franchise)
-            if collision:
-                status = (
-                    f"Known Series NOT applied: code '{proposed}' is already used by "
-                    f"'{collision}'. Fix it in resolve.py."
-                )
-            else:
-                prior_text = shortname_path.read_text(encoding="utf-8") if shortname_path.exists() else None
-                save_shortname_entry(shortname_path, proposed, primary_franchise)
-                if verify_shortname_entry(shortname_path, proposed, primary_franchise):
-                    code = proposed
-                    shortname_entries = load_shortname_map(layout)
-                    shortname_write = {
-                        "path": shortname_path,
-                        "existed_before": prior_text is not None,
-                        "snapshot": prior_text,
-                    }
-                else:
-                    status = "Known Series NOT applied: the shortname save didn't persist to disk."
-        if code:
-            entry["archive_override"] = "known_series"
-        else:
-            # Never silently swallow a ticked checkbox -- if nothing above
-            # produced a code, say so rather than dropping the override.
-            entry.pop("archive_override", None)
-            if primary_franchise and not status:
-                status = f"Known Series NOT applied: no shortname could be resolved for '{primary_franchise}'."
-            elif not primary_franchise:
-                status = "Known Series NOT applied: this entry has no franchise tag."
-    elif entry.get("archive_override") in ("known_series", "artist_original"):
+        entry["archive_override"] = "known_series"
+    else:
+        # Any older override goes too, "unknown_source" included: this decision replaces it.
         entry.pop("archive_override", None)
 
-    entry["status"] = "approved"
-    save_manifest(manifest)
 
-    last_action = {
-        "type": "accept",
-        "index": index,
-        "post_id": post_id,
-        "prior": parsed["prior"],
-        "map_write": map_write,
-        "shortname_write": shortname_write,
-        # Deep copy of layout.json taken BEFORE a character alias was learned,
-        # or None when none was. Undo restores it wholesale, same as resolve.py.
-        "layout_snapshot": layout_snapshot,
-    }
-    # Resume after the entry that was just accepted, which is not necessarily
-    # "one past wherever the cursor happens to be" on the deferred path.
-    current_index = index + 1
-    return status
+def _known_series_code(franchise):
+    """(code to save, question) for a ticked Known Series box. (None, None) when the
+    series already has a code; a question when the reviewer has to give one."""
+    if match_shortname(franchise, shortname_entries, series_aliases):
+        return None, None
+    proposed = propose_shortname_code(franchise, shortname_entries)
+    taken_by = proposed and find_shortname_collision(
+        Path(layout["shortname_file"]), proposed, franchise)
+    if proposed and not taken_by:
+        return proposed, None
+    # Never silently swallow a ticked checkbox -- if nothing above
+    # produced a code, say so rather than dropping the override.
+    why = (f"Its code would be **{proposed}**, which “{taken_by}” already uses."
+           if taken_by else "Oshiire can't make one from this name.")
+    return None, (f"**“{franchise}”** has no shortname code yet. {why}\n\n"
+                  "Type a short code. It's added to the names of images filed under Known Series, "
+                  "and saved with the series name when the accept finishes.")
+
+
+def _next_question(pending):
+    """Open the next confirm panel this accept needs, or finish it. The answers are
+    only held in `pending` until then: cancelling at any panel saves nothing."""
+    global pending_accept, _panel_serial
+    parsed, asked, stage = pending["parsed"], pending["asked"], None
+
+    if "code" not in asked:
+        asked.add("code")
+        if parsed["known_series"] and not parsed["is_oc"]:
+            pending["code_for"] = canonicalize_series(parsed["franchise"][0], series_aliases)
+            pending["code"], pending["code_prompt"] = _known_series_code(pending["code_for"])
+            if pending["code_prompt"]:
+                stage = "code"
+
+    if stage is None and "subreddit" not in asked:
+        asked.add("subreddit")
+        choices = _map_choices(pending)
+        if choices:
+            stage, pending["map_choices"] = "subreddit", choices
+
+    if stage is None and "character" not in asked:
+        asked.add("character")
+        # No subreddit question to ask -- but a character alias may still be
+        # worth learning, and that panel defers the accept the same way.
+        alias = _character_alias_candidate(
+            parsed["franchise"], parsed["characters"], crossover=parsed["crossover"],
+            known_series=parsed["known_series"], is_oc=parsed["is_oc"],
+            same_series_group=parsed["same_series_group"],
+        )
+        if alias:
+            stage = "character"
+            pending["alias_folder"], pending["alias_variant"], pending["alias_choices"] = alias
+
+    if stage is None:
+        return _finalize_accept(pending)
+    _panel_serial += 1
+    pending_accept = {**pending, "stage": stage, "serial": _panel_serial}
+    return _render_current()
+
+
+def _map_choices(pending):
+    """The "remember this subreddit" answers, or [] when there is nothing to ask."""
+    parsed, subreddit = pending["parsed"], pending["subreddit"]
+    single_franchise = len(parsed["franchise"]) == 1
+    eligible = not subreddit_is_mapped(subreddit) and single_franchise
+    if not eligible:
+        return []
+    single_character = len(parsed["characters"]) == 1
+    franchise = parsed["franchise"][0]
+    character = parsed["characters"][0] if single_character else None
+    allow_both = single_character and not parsed["crossover"] and not parsed["same_series_group"]
+
+    choices = []
+    if allow_both:
+        choices.append((f'Always map r/{subreddit} to franchise "{franchise}" and character "{character}"', "both"))
+    choices.append((f'Always map r/{subreddit} to franchise "{franchise}" only', "franchise_only"))
+    choices.append(("Just this once (don't remember)", "once"))
+    return choices
 
 
 def on_character_validation(character_text, franchise_text, crossover_value,
@@ -2838,9 +3165,9 @@ def on_franchise_validation(franchise_text):
     return _franchise_validation_md(_parse_lines(franchise_text))
 
 
+@_on_page
 def on_accept(character_text, franchise_text, crossover_value, same_series_group_value, wallpaper_value,
               known_series_value, oc_value):
-    global pending_accept
     entry = _current_entry()
     if entry is None:
         return _render_current()
@@ -2877,122 +3204,70 @@ def on_accept(character_text, franchise_text, crossover_value, same_series_group
         "edited": edited,
     }
 
-    subreddit = entry.get("subreddit", "")
-    single_franchise = len(new_franchise) == 1
-    eligible = not subreddit_is_mapped(subreddit) and single_franchise
-
-    if not eligible:
-        # No subreddit question to ask -- but a character alias may still be
-        # worth learning, and that panel defers the accept the same way.
-        alias = _character_alias_candidate(
-            new_franchise, new_characters, crossover=new_crossover,
-            known_series=new_known_series, is_oc=new_oc,
-            same_series_group=new_same_series_group,
+    if new_known_series and not new_oc and not new_franchise:
+        return _character_alias_panel(
+            new_characters, new_franchise, new_crossover, new_same_series_group,
+            new_wallpaper, new_known_series, new_oc,
+            status="Not accepted yet: “File as Known Series” needs a franchise. "
+                   "Add one, or untick the box.",
         )
-        if alias:
-            pending_accept = {
-                "entry": entry, "parsed": parsed, "subreddit": subreddit,
-                "franchise": None, "character": None,
-                "post_id": queue[current_index], "index": current_index,
-                "map_write": None, "stage": "character",
-                "alias_folder": alias[0], "alias_variant": alias[1], "alias_choices": alias[2],
-            }
-            return _character_alias_panel(new_characters, new_franchise, new_crossover,
-                                          new_same_series_group, new_wallpaper,
-                                          new_known_series, new_oc)
-        status = _finalize_accept(entry, parsed, map_write=None,
-                                  post_id=queue[current_index], index=current_index)
-        return _render_current(status)
-
-    single_character = len(new_characters) == 1
-    franchise = new_franchise[0]
-    character = new_characters[0] if single_character else None
-    allow_both = single_character and not new_crossover and not new_same_series_group
 
     # post_id/index are captured HERE, with the entry, because the accept is
     # finalized in a later event (the confirm click). See _finalize_accept.
-    pending_accept = {"entry": entry, "parsed": parsed, "subreddit": subreddit,
-                       "franchise": franchise, "character": character,
-                       "post_id": queue[current_index], "index": current_index,
-                       "map_write": None, "stage": "subreddit"}
-
-    choices = []
-    if allow_both:
-        choices.append((f'Always map r/{subreddit} to franchise "{franchise}" and character "{character}"', "both"))
-    choices.append((f'Always map r/{subreddit} to franchise "{franchise}" only', "franchise_only"))
-    choices.append(("Just this once (don't remember)", "once"))
-
-    # Keep the textboxes showing what the user just typed (not the stale
-    # pre-edit entry values _render_current() would otherwise re-render).
-    render = _render_current()
-    render[character_box] = "\n".join(new_characters)
-    render[franchise_box] = "\n".join(new_franchise)
-    render[crossover_box] = new_crossover
-    render[same_series_group_box] = new_same_series_group
-    render[wallpaper_box] = new_wallpaper
-    render[map_prompt_group] = gr.update(visible=True, elem_classes=["confirm-panel"])
-    render[map_prompt_md] = f"r/{subreddit} isn't mapped yet. Remember this for future posts?"
-    render[map_prompt_radio] = gr.update(choices=choices, value="once")
-    render[known_series_box] = new_known_series
-    render[oc_box] = new_oc
-    return render
+    return _next_question({
+        "parsed": parsed, "subreddit": entry.get("subreddit", ""),
+        "post_id": queue[current_index], "index": current_index, "asked": set(),
+        "code": None, "code_typed": "", "map_answer": None, "alias_answer": None,
+    })
 
 
-def on_map_prompt_confirm(choice):
-    global pending_accept
+@_on_page
+def on_code_confirm(code_text):
+    """The Known Series code the reviewer typed. Held, like every other answer,
+    until the accept is final."""
     pending = pending_accept
-    pending_accept = None
-    if pending is None:
+    if pending is None or pending["stage"] != "code":
+        return _render_current()
+    code = (code_text or "").strip()
+    pending["code_typed"] = code
+    problem = shortname_code_problem(code)
+    if not problem:
+        taken_by = find_shortname_collision(Path(layout["shortname_file"]), code, pending["code_for"])
+        problem = taken_by and f"The code {code} is already used by “{taken_by}”. Type another one."
+    if problem:
+        return _render_current(problem)
+    pending["code"] = code
+    return _next_question(pending)
+
+
+@_on_page
+def on_map_prompt_confirm(choice):
+    pending = pending_accept
+    if pending is None or pending["stage"] != "subreddit":
         return _render_current()
 
-    map_write = None
+    parsed = pending["parsed"]
     if choice == "both":
-        save_subreddit_map_entry(pending["subreddit"], pending["franchise"], pending["character"])
-        map_write = pending["subreddit"]
+        pending["map_answer"] = (parsed["franchise"][0], parsed["characters"][0])
     elif choice == "franchise_only":
-        save_subreddit_map_entry(pending["subreddit"], pending["franchise"])
-        map_write = pending["subreddit"]
+        pending["map_answer"] = (parsed["franchise"][0],)
 
     # Chain, don't finalize: the two questions are independent, so a subreddit
     # answer must not swallow an unlearned character name. The accept stays
     # deferred through the second panel and still commits at one point.
-    parsed = pending["parsed"]
-    alias = _character_alias_candidate(
-        parsed["franchise"], parsed["characters"], crossover=parsed["crossover"],
-        known_series=parsed["known_series"], is_oc=parsed["is_oc"],
-        same_series_group=parsed["same_series_group"],
-    )
-    if alias:
-        pending_accept = {
-            **pending, "map_write": map_write, "stage": "character",
-            "alias_folder": alias[0], "alias_variant": alias[1], "alias_choices": alias[2],
-        }
-        return _character_alias_panel(
-            parsed["characters"], parsed["franchise"], parsed["crossover"],
-            parsed["same_series_group"], parsed["wallpaper"],
-            parsed["known_series"], parsed["is_oc"],
-        )
-
-    status = _finalize_accept(pending["entry"], parsed, map_write=map_write,
-                              post_id=pending["post_id"], index=pending["index"])
-    return _render_current(status)
+    return _next_question(pending)
 
 
-def _commit_pending_accept(layout_snapshot=None):
+def _commit_pending_accept(alias_answer=None):
     """Finish the deferred accept held in pending_accept."""
-    global pending_accept
     pending = pending_accept
-    pending_accept = None
-    if pending is None:
+    if pending is None or pending["stage"] != "character":
         return _render_current()
-    status = _finalize_accept(
-        pending["entry"], pending["parsed"], map_write=pending.get("map_write"),
-        post_id=pending["post_id"], index=pending["index"],
-        layout_snapshot=layout_snapshot,
-    )
-    return _render_current(status)
+    pending["alias_answer"] = alias_answer
+    return _finalize_accept(pending)
 
 
+@_on_page
 def on_character_alias_save(selected_character):
     """Learn variant -> canonical for this franchise, then finish the accept.
 
@@ -3019,11 +3294,11 @@ def on_character_alias_save(selected_character):
             parsed["known_series"], parsed["is_oc"],
             status="Pick the character folder first, or choose \"Just this once\".",
         )
-    snapshot = copy.deepcopy(layout)
-    save_character_alias(pending["alias_folder"], pending["alias_variant"], selected, layout)
-    return _commit_pending_accept(layout_snapshot=snapshot)
+    return _commit_pending_accept(lambda: save_character_alias(
+        pending["alias_folder"], pending["alias_variant"], selected, layout))
 
 
+@_on_page
 def on_character_alias_skip():
     """File this one image and learn nothing -- no layout.json write at all.
     The name is offered again on the next image that carries it; the two
@@ -3041,11 +3316,11 @@ def _persistent_alias_answer(writer):
     pending = pending_accept
     if pending is None or pending.get("stage") != "character":
         return _render_current()
-    snapshot = copy.deepcopy(layout)
-    writer(pending["alias_folder"], pending["alias_variant"], layout)
-    return _commit_pending_accept(layout_snapshot=snapshot)
+    return _commit_pending_accept(
+        lambda: writer(pending["alias_folder"], pending["alias_variant"], layout))
 
 
+@_on_page
 def on_character_alias_group_route():
     """Pin this name to the franchise's group subfolder, then finish the accept.
 
@@ -3055,6 +3330,7 @@ def on_character_alias_group_route():
     return _persistent_alias_answer(save_character_group_route)
 
 
+@_on_page
 def on_character_alias_dismiss():
     """Stop prompting about this name, then finish the accept.
 
@@ -3064,9 +3340,15 @@ def on_character_alias_dismiss():
     return _persistent_alias_answer(save_character_alias_dismissal)
 
 
-def on_undo():
-    global current_index, last_action, pending_accept, shortname_entries
+@_on_page
+def on_review_skipped():
+    """The end screen's button: go round again with everything still waiting."""
+    _rebuild_queue()
+    return _render_current()
 
+
+@_on_page
+def on_undo():
     if pending_accept is not None:
         # The confirm panel is open, so the accept hasn't been written yet --
         # here Undo means "cancel that", and it must stay on THIS entry.
@@ -3076,43 +3358,78 @@ def on_undo():
         _cancel_pending_accept()
         return _render_current("Accept cancelled — nothing was saved.")
 
-    if last_action is None:
+    step = undo_history.last()
+    if step is None:
         return _render_current()
+    entry = manifest.get(step["key"])
+    why_not = _undo_problem(step, entry)
+    if why_not:
+        undo_history.drop_last()
+        return _render_current(f"Couldn't undo that one, nothing was changed: {why_not}")
 
-    action = last_action
-    last_action = None
+    status = ""
+    if step["type"] != "skip":
+        failed, status = _undo_decision(step, entry)
+        if failed:
+            return _render_current(failed)
+    undo_history.drop_last()
+    _bring_back(step["key"])
+    return _render_current(status)
 
-    if action["type"] == "skip":
-        current_index = action["index"]
-    elif action["type"] == "reject":
-        entry = manifest[action["post_id"]]
-        entry["status"] = action["prior"]["status"]
+
+def _undo_problem(step, entry):
+    """Why this step can't be taken back any more, or None. Never lets an image go
+    back to waiting without its file."""
+    if entry is None:
+        return "that image is no longer in the manifest."
+    status = entry.get("status")
+    if status == "archived":
+        return f"“{entry.get('title', '')}” has been filed since."
+    expected = {"skip": WAITING_STATUS, "accept": "approved", "reject": "rejected"}[step["type"]]
+    if status != expected:
+        return f"“{entry.get('title', '')}” has been changed since."
+    if step["type"] == "accept" and not Path(entry["local_path"]).exists():
+        return f"the file of “{entry.get('title', '')}” is missing."
+    if step["type"] == "reject" and not undolog.rejected_path(step["key"], entry["local_path"]).exists():
+        if undolog.has_expired(entry):
+            return (f"“{entry.get('title', '')}” was rejected more than {undolog.KEEP_DAYS} days ago, "
+                    "so its file has been deleted.")
+        return f"the file of “{entry.get('title', '')}” is missing from {undolog.REJECTED_DIR}."
+    return None
+
+
+def _undo_decision(step, entry):
+    """Take back an Accept or a Reject as a unit. (failure message or None, status)."""
+    before, layout_before = dict(entry), copy.deepcopy(layout)
+    local_path = Path(entry["local_path"])
+    kept = undolog.rejected_path(step["key"], local_path)
+    backup = undolog.FileBackup([SUBREDDIT_MAP_PATH, Path(layout["shortname_file"]), LAYOUT_PATH])
+    moved, left = False, []
+    try:
+        if step["type"] == "reject":
+            undolog.move_file(kept, local_path)
+            moved = True
+            entry["status"] = step["prior"]["status"]
+            entry.pop("rejected_at", None)
+        else:
+            left = undolog.undo_edits(step["edits"], layout)
+            entry.update(step["prior"])
+            if step["prior"].get("archive_override") is None:
+                entry.pop("archive_override", None)
         save_manifest(manifest)
-        if action["file_bytes"] is not None:
-            Path(action["local_path"]).write_bytes(action["file_bytes"])
-        current_index = action["index"]
-    elif action["type"] == "accept":
-        entry = manifest[action["post_id"]]
-        entry.update(action["prior"])
-        if action["prior"].get("archive_override") is None:
-            entry.pop("archive_override", None)
-        save_manifest(manifest)
-        if action.get("map_write"):
-            remove_subreddit_map_entry(action["map_write"])
-        if action.get("shortname_write"):
-            sw = action["shortname_write"]
-            undo_shortname_write(sw["path"], sw["existed_before"], sw["snapshot"])
-            shortname_entries = load_shortname_map(layout)
-        if action.get("layout_snapshot") is not None:
-            # A character alias was learned as part of this accept -- unlearn it.
-            # Mutate in place: layout is shared by reference with the helpers
-            # that read it, so rebinding the global would leave them stale.
-            layout.clear()
-            layout.update(action["layout_snapshot"])
-            save_layout(layout)
-        current_index = action["index"]
-
-    return _render_current()
+    except (OSError, ValueError) as exc:
+        entry.clear()
+        entry.update(before)
+        resolve._roll_back(backup, layout_before)
+        return f"Undo didn't work ({exc}). " + _move_back(moved, local_path, kept), ""
+    # A character alias was learned as part of this accept -- unlearn it.
+    # Mutate in place: layout is shared by reference with the helpers
+    # that read it, so rebinding the global would leave them stale.
+    _refresh_shortname_entries()
+    if left:
+        return None, (f"Undone, except for {', '.join(left)}: it has been changed since, "
+                      "so it was left as it is.")
+    return None, ""
 
 
 # ---------------------------------------------------------------------------
@@ -3824,6 +4141,17 @@ def on_character_select(franchise):
     return _character_render(franchise)
 
 
+def _make_folder(rel):
+    """Create a folder just configured on the Character Folders tab. "" when it's
+    there now, else a sentence saying it isn't; the setting is saved either way."""
+    try:
+        make_archive_folder(archive_dir, rel)
+    except ArchiveUnavailable as exc:
+        return (f" ⚠️ The folder `{rel}/` wasn't created: {exc}. Resolve offers to create it "
+                "when an image needs it.")
+    return ""
+
+
 def on_character_promote(franchise, name, old_folder):
     """Give `name` its own folder. `old_folder` is the folder it is grouped in
     today, and is passed from the row rather than re-derived -- the alias is
@@ -3838,6 +4166,7 @@ def on_character_promote(franchise, name, old_folder):
     # the folder on disk is called.
     new_folder = resolve_character(franchise, definition, name, layout) or name
     note = _still_to_move_md(name, f"{franchise}/{old_folder}", f"{franchise}/{new_folder}")
+    note += _make_folder(f"{franchise}/{new_folder}")
     return _character_render(
         franchise,
         status=(f"✅ **{name}** now has its own folder, `{franchise}/{new_folder}/`. "
@@ -4077,7 +4406,7 @@ def on_series_apply(selected, folder, confirm):
     known_root = (layout.get("special_folders") or {}).get("others_known_series") or ""
     move = _series_move_line(archived_in_known, override_count, code, dest, known_root)
     return _series_render(
-        status=f"✅ Future **{selected}** images now file to `{dest}/`. {move}"
+        status=f"✅ Future **{selected}** images now file to `{dest}/`. {move}{_make_folder(dest)}"
     )
 
 
@@ -4105,7 +4434,7 @@ def on_series_create(name, confirm):
     return _create_series_render(
         status=(f"✅ Future images tagged exactly **{stripped}** now file to "
                 f"`{stripped}/`. Other spellings can be added under "
-                "**Settings → Franchise aliases**.")
+                "**Settings → Franchise aliases**." + _make_folder(stripped))
     )
 
 
@@ -4382,8 +4711,9 @@ def on_ca_delete(folder, selected):
 # ---------------------------------------------------------------------------
 
 def _refresh_series_aliases():
-    global series_aliases
-    series_aliases = load_series_aliases()
+    aliases = load_series_aliases()
+    series_aliases.clear()
+    series_aliases.update(aliases)
 
 
 def _sa_render(selected=None, status="", key_text=None):
@@ -4488,8 +4818,7 @@ def _sn_find(full_name):
 
 
 def _refresh_shortname_entries():
-    global shortname_entries
-    shortname_entries = load_shortname_map(layout)
+    shortname_entries[:] = load_shortname_map(layout)
 
 
 def _sn_render(selected=None, status="", code_text=None, full_text=None):
@@ -4671,6 +5000,16 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
         review_back_btn = gr.Button("← Menu", size="sm", scale=0)
         gr.Markdown("## Review")
     header_md = gr.Markdown()
+    # What this page is showing (page_token), kept in the browser so a click carries
+    # what the user was looking at. Hidden by class: a visible=False component isn't
+    # in the page at all.
+    page_box = gr.Textbox(elem_classes=["page-hidden"], show_label=False, container=False)
+    # The end of the queue: skipped images can be gone through again, and the last
+    # action can still be undone (undo_btn is hidden with review_group).
+    with gr.Row(elem_classes=["page-hidden"]) as end_row:
+        review_skipped_btn = gr.Button("Review skipped images", variant="primary",
+                                       elem_classes=["page-hidden"])
+        end_undo_btn = gr.Button("Undo last action")
 
     with gr.Group() as review_group:
         with gr.Group(visible=False) as dup_group:
@@ -4720,6 +5059,12 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
                     accept_btn = gr.Button("Accept", variant="primary")
 
                 undo_btn = gr.Button("Undo last action", elem_id="undo-btn")
+
+                # Known Series is ticked and no code could be proposed. Asked first.
+                with gr.Column(elem_classes=["page-hidden"]) as code_group:
+                    code_md = gr.Markdown()
+                    code_box = gr.Textbox(label="Shortname code", max_lines=1, elem_classes=["nospell"])
+                    code_confirm_btn = gr.Button("Use this code", variant="primary")
 
                 with gr.Group(visible=False) as map_prompt_group:
                     map_prompt_md = gr.Markdown()
@@ -4778,24 +5123,34 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
         char_alias_group,
         char_alias_md,
         char_alias_dropdown,
+        page_box,
+        end_row,
+        review_skipped_btn,
+        end_undo_btn,
+        code_group,
+        code_md,
+        code_box,
     ]
 
     demo.load(fn=_render_current, outputs=outputs)
-    skip_btn.click(fn=on_skip, outputs=outputs)
-    reject_btn.click(fn=on_reject, outputs=outputs)
+    skip_btn.click(fn=on_skip, inputs=[page_box], outputs=outputs)
+    reject_btn.click(fn=on_reject, inputs=[page_box], outputs=outputs)
     accept_btn.click(
         fn=on_accept,
         inputs=[character_box, franchise_box, crossover_box, same_series_group_box, wallpaper_box,
-                known_series_box, oc_box],
+                known_series_box, oc_box, page_box],
         outputs=outputs,
     )
-    map_prompt_confirm_btn.click(fn=on_map_prompt_confirm, inputs=[map_prompt_radio], outputs=outputs)
-    char_alias_save_btn.click(fn=on_character_alias_save, inputs=[char_alias_dropdown], outputs=outputs)
-    char_alias_skip_btn.click(fn=on_character_alias_skip, outputs=outputs)
-    char_alias_group_route_btn.click(fn=on_character_alias_group_route, outputs=outputs)
-    char_alias_dismiss_btn.click(fn=on_character_alias_dismiss, outputs=outputs)
-    dup_action_btn.click(fn=on_reject_duplicate, outputs=outputs)
-    undo_btn.click(fn=on_undo, outputs=outputs)
+    code_confirm_btn.click(fn=on_code_confirm, inputs=[code_box, page_box], outputs=outputs)
+    map_prompt_confirm_btn.click(fn=on_map_prompt_confirm, inputs=[map_prompt_radio, page_box], outputs=outputs)
+    char_alias_save_btn.click(fn=on_character_alias_save, inputs=[char_alias_dropdown, page_box], outputs=outputs)
+    char_alias_skip_btn.click(fn=on_character_alias_skip, inputs=[page_box], outputs=outputs)
+    char_alias_group_route_btn.click(fn=on_character_alias_group_route, inputs=[page_box], outputs=outputs)
+    char_alias_dismiss_btn.click(fn=on_character_alias_dismiss, inputs=[page_box], outputs=outputs)
+    dup_action_btn.click(fn=on_reject_duplicate, inputs=[page_box], outputs=outputs)
+    undo_btn.click(fn=on_undo, inputs=[page_box], outputs=outputs)
+    end_undo_btn.click(fn=on_undo, inputs=[page_box], outputs=outputs)
+    review_skipped_btn.click(fn=on_review_skipped, inputs=[page_box], outputs=outputs)
     # Client-side only: no server round-trip, not in `outputs`, no effect on the
     # render contract (EXPECTED_OUTPUT_COUNT stays 27).
     fullscreen_btn.click(fn=None, inputs=None, outputs=None, js=FULLSCREEN_JS)
@@ -4918,6 +5273,9 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
             ingest_primary_btn = gr.Button(variant="primary", elem_classes=["page-hidden"])
             # Shown only when the run found nothing new (see _ingest_result_extra):
             # the full-listing fix lives on the Free up saved space page.
+            # Shown with it, unless the run already covered the whole list.
+            ingest_whole_btn = gr.Button("Check my whole saved list", variant="primary",
+                                         elem_classes=["page-hidden"])
             ingest_freeup_btn = gr.Button("Free up space", variant="secondary",
                                           elem_classes=["page-hidden"])
             ingest_result_back_btn = gr.Button("Back to menu", variant="secondary")
@@ -5688,7 +6046,7 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
 
   # Opening Review repaints only if a job invalidated the queue since last view.
   menu_review_btn.click(fn=_nav_review, outputs=nav_outputs).then(
-      fn=_review_open, outputs=outputs)
+      fn=_review_open, inputs=[page_box], outputs=outputs)
   # Opening Resolve re-reads disk (it's its own page's open fn) and marks review
   # dirty (see _nav_to) so review re-reads before it can save over any write.
   menu_resolve_btn.click(fn=_nav_resolve, outputs=nav_outputs).then(
@@ -5698,7 +6056,7 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
   # log accordion closed and empty).
   _ingest_reset_outputs = [ingest_run_btn, ingest_result_group, ingest_log_acc,
                            ingest_log_box, ingest_status_md, ingest_primary_btn,
-                           ingest_seal, ingest_freeup_btn, ingest_full_chk]
+                           ingest_seal, ingest_freeup_btn, ingest_whole_btn, ingest_full_chk]
   _unsave_reset_outputs = [unsave_run_btn, unsave_result_group, unsave_log_acc,
                            unsave_log_box, unsave_status_md, unsave_primary_btn,
                            unsave_seal, unsave_openfolder_status,
@@ -5740,16 +6098,21 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
   # out (the entry stays pending), the same as Cancel.
   for _back_btn in BACK_BUTTONS:
       _home_fn = _nav_home_from_review if _back_btn is review_back_btn else _nav_home
-      _back_btn.click(fn=_home_fn, outputs=nav_outputs).then(
+      _back_btn.click(fn=_home_fn, inputs=[page_box] if _back_btn is review_back_btn else None,
+                      outputs=nav_outputs).then(
           fn=_menu_availability, outputs=menu_avail_outputs)
 
   # Job pages: each run button streams its pipeline (now filling a result panel),
   # then re-checks availability. The result-panel outputs are added to each.
-  ingest_run_btn.click(fn=on_ingest_run, inputs=[ingest_full_chk], outputs=[
+  _ingest_outputs = [
       ingest_run_btn, ingest_back_btn, ingest_status_md, ingest_log_box,
       ingest_result_group, ingest_seal, ingest_result_text, ingest_primary_btn,
-      ingest_log_acc, ingest_freeup_btn, ingest_full_chk,
-  ]).then(fn=_menu_availability, outputs=menu_avail_outputs)
+      ingest_log_acc, ingest_freeup_btn, ingest_whole_btn, ingest_full_chk,
+  ]
+  ingest_run_btn.click(fn=on_ingest_run, inputs=[ingest_full_chk], outputs=_ingest_outputs
+      ).then(fn=_menu_availability, outputs=menu_avail_outputs)
+  ingest_whole_btn.click(fn=on_ingest_whole_list, outputs=_ingest_outputs
+      ).then(fn=_menu_availability, outputs=menu_avail_outputs)
   # The Ingest "nothing new" button and the Manage entry both open the Free up
   # saved space page (resetting its result panel), same as a menu door.
   ingest_freeup_btn.click(fn=_nav_unsave, outputs=nav_outputs).then(
@@ -5795,15 +6158,15 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
   # File images has no next step (only Back to menu).
   # Preview filing can also offer Resolve or Review (see _dryrun_result_extra).
   ingest_primary_btn.click(fn=_nav_review, outputs=nav_outputs).then(
-      fn=_review_open, outputs=outputs)
+      fn=_review_open, inputs=[page_box], outputs=outputs)
   backfill_primary_btn.click(fn=_nav_review, outputs=nav_outputs).then(
-      fn=_review_open, outputs=outputs)
+      fn=_review_open, inputs=[page_box], outputs=outputs)
   archive_dryrun_primary_btn.click(fn=_nav_archive_apply, outputs=nav_outputs).then(
       fn=_reset_archive_apply, outputs=_apply_reset_outputs)
   archive_dryrun_resolve_btn.click(fn=_nav_resolve, outputs=nav_outputs).then(
       fn=resolve_open, outputs=resolve_outputs)
   archive_dryrun_review_btn.click(fn=_nav_review, outputs=nav_outputs).then(
-      fn=_review_open, outputs=outputs)
+      fn=_review_open, inputs=[page_box], outputs=outputs)
   for _rb in (ingest_result_back_btn, backfill_result_back_btn,
               archive_dryrun_result_back_btn, archive_apply_result_back_btn,
               unsave_result_back_btn):
@@ -5842,6 +6205,12 @@ def launch_app(inbrowser=True, block=True) -> str:
     # cache -- sits under cwd and is already served without an entry here.
     allowed_paths = [str(archive_dir)] if archive_dir else []
     blocked_paths = _blocked_paths()
+    # App start is the only time rejected files are deleted (and a reject or undo
+    # that a crash cut in half is put right).
+    fixed, deleted = undolog.tidy_rejected(manifest)
+    if fixed or deleted:
+        print(f"  rejected images: put {fixed} back where they belong, deleted {deleted} "
+              f"older than {undolog.KEEP_DAYS} days.")
     # Launch non-blocking so the browser can be opened at the themed URL
     # (?__theme=light), then block here if the caller asked to. gradio follows
     # the system's dark mode otherwise, which would wreck the closet palette.

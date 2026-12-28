@@ -142,7 +142,7 @@ class UntaggedCharacterTest(unittest.TestCase):
         layout_before = copy.deepcopy(resolve.layout)
         layout_file_before = (self._tmp / "layout.json").read_text(encoding="utf-8")
         self._show("t3_empty")
-        out = resolve.on_map_character_alias("NPCs")
+        out = resolve.on_map_character_alias("NPCs", resolve.page_token())
 
         self.assertEqual(resolve.manifest["t3_empty"]["character_guess"], ["NPCs"])
         self.assertEqual(self._disk_manifest()["t3_empty"]["character_guess"], ["NPCs"])
@@ -156,7 +156,7 @@ class UntaggedCharacterTest(unittest.TestCase):
 
     def test_it_then_routes_to_the_franchise_character_subfolder(self):
         self._show("t3_empty")
-        self.resolve.on_map_character_alias("NPCs")
+        self.resolve.on_map_character_alias("NPCs", self.resolve.page_token())
         result = self._route("t3_empty")
         self.assertEqual((result.action, result.dest_dir), ("move", f"{FOLDER}/NPCs"))
 
@@ -168,14 +168,14 @@ class UntaggedCharacterTest(unittest.TestCase):
 
     def test_an_entry_without_the_key_works_the_same(self):
         self._show("t3_absent")
-        self.resolve.on_map_character_alias("Ayaka")
+        self.resolve.on_map_character_alias("Ayaka", self.resolve.page_token())
         self.assertEqual(self.resolve.manifest["t3_absent"]["character_guess"], ["Ayaka"])
         self.assertEqual(self._route("t3_absent").dest_dir, f"{FOLDER}/Ayaka")
 
     def test_undo_restores_an_empty_list_not_a_missing_key(self):
         self._show("t3_empty")
-        self.resolve.on_map_character_alias("NPCs")
-        out = self.resolve.on_undo()
+        self.resolve.on_map_character_alias("NPCs", self.resolve.page_token())
+        out = self.resolve.on_undo(self.resolve.page_token())
         entry = self.resolve.manifest["t3_empty"]
         self.assertIn("character_guess", entry)
         self.assertEqual(entry["character_guess"], [])
@@ -186,14 +186,14 @@ class UntaggedCharacterTest(unittest.TestCase):
 
     def test_undo_restores_an_absent_key_as_absent(self):
         self._show("t3_absent")
-        self.resolve.on_map_character_alias("Ayaka")
-        self.resolve.on_undo()
+        self.resolve.on_map_character_alias("Ayaka", self.resolve.page_token())
+        self.resolve.on_undo(self.resolve.page_token())
         self.assertNotIn("character_guess", self.resolve.manifest["t3_absent"])
         self.assertNotIn("character_guess", self._disk_manifest()["t3_absent"])
 
     def test_nothing_selected_changes_nothing(self):
         self._show("t3_empty")
-        out = self.resolve.on_map_character_alias(None)
+        out = self.resolve.on_map_character_alias(None, self.resolve.page_token())
         self.assertEqual(out[0], "Pick a character first.")
         self.assertEqual(self.resolve.manifest["t3_empty"]["character_guess"], [])
         self.assertIsNone(self.resolve.last_action)
@@ -203,7 +203,7 @@ class UntaggedCharacterTest(unittest.TestCase):
         resolve = self.resolve
         resolve.manifest["t3_empty"]["franchise"] = ["Nowhere At All"]
         try:
-            out = resolve.on_map_character_alias("NPCs")
+            out = resolve.on_map_character_alias("NPCs", resolve.page_token())
         finally:
             resolve.manifest["t3_empty"]["franchise"] = [FOLDER]
         self.assertEqual(resolve.manifest["t3_empty"]["character_guess"], [])
@@ -238,7 +238,7 @@ class UntaggedCharacterTest(unittest.TestCase):
     def test_a_tagged_entry_still_writes_the_alias_and_keeps_its_tag(self):
         resolve = self.resolve
         self._show("t3_tagged")
-        out = resolve.on_map_character_alias("Ayaka")
+        out = resolve.on_map_character_alias("Ayaka", resolve.page_token())
         self.assertEqual(self._disk_layout()["character_aliases"][FOLDER]["Aya"], "Ayaka")
         self.assertEqual(resolve.manifest["t3_tagged"]["character_guess"], ["Aya"])  # untouched
         self.assertEqual(resolve.last_action["kind"], "layout")
@@ -248,8 +248,8 @@ class UntaggedCharacterTest(unittest.TestCase):
     def test_a_tagged_undo_still_reverts_the_layout(self):
         resolve = self.resolve
         self._show("t3_tagged")
-        resolve.on_map_character_alias("Ayaka")
-        resolve.on_undo()
+        resolve.on_map_character_alias("Ayaka", resolve.page_token())
+        resolve.on_undo(resolve.page_token())
         self.assertNotIn("Aya", self._disk_layout().get("character_aliases", {}).get(FOLDER, {}))
 
     # -- the control's label ------------------------------------------------------

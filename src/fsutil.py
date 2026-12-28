@@ -25,6 +25,23 @@ ATTEMPTS = 10
 # Sleeps between attempts: 9 gaps summing to about 1 second.
 BACKOFF_S = (0.01, 0.02, 0.04, 0.06, 0.1, 0.15, 0.2, 0.2, 0.22)
 
+_written = {}  # absolute path -> signature of what this process last put there
+
+
+def signature(path):
+    """(mtime_ns, size), or None when the file isn't there. A rename keeps both."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_size)
+
+
+def last_written(path):
+    """The signature of this process's own last write to `path`, or None. A file
+    that still has it hasn't been changed by anyone else."""
+    return _written.get(os.path.abspath(path))
+
 
 def _retryable(exc):
     return isinstance(exc, PermissionError) and getattr(exc, "winerror", None) in RETRY_WINERRORS
@@ -35,14 +52,17 @@ def replace(src, dst, *, platform=None, _replace=None, _sleep=None):
     open elsewhere. `platform`, `_replace` and `_sleep` exist for tests."""
     platform = sys.platform if platform is None else platform
     do_replace = os.replace if _replace is None else _replace
+    written = signature(src)
     if platform != "win32":
         do_replace(src, dst)
+        _written[os.path.abspath(dst)] = written
         return
     sleep = time.sleep if _sleep is None else _sleep
     first = None
     for attempt in range(ATTEMPTS):
         try:
             do_replace(src, dst)
+            _written[os.path.abspath(dst)] = written
             return
         except PermissionError as exc:
             if not _retryable(exc):

@@ -66,6 +66,11 @@ data/jobs.prev.log
 # Marks a saved-list walk that hasn't finished (ingest.py). Machine-local.
 data/walk_unfinished.json*
 
+# Review's undo steps and the images you rejected, kept for a while so Undo can
+# bring them back (undolog.py). Same class as staging/.
+data/undo.json*
+data/rejected/
+
 # App preferences the app writes itself (launch mode). Machine-local; not a
 # secret (secrets live in .env, which the app never writes), but per-machine.
 data/settings.json

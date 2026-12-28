@@ -95,6 +95,7 @@ DENY_APP_TREE = (
     "data/settings.json", "data/config.env",
     "data/archive_index.db*", "data/oshiire.*", "data/jobs.*", "data/run.lock",
     "data/walk_unfinished.json*",
+    "data/undo.json*", "data/rejected/**",
     "data/thumbs/**",
     "data/backfill/**",  # *.example.* excepted below
     "data/saved_posts.csv", "data/unsave_list.json",

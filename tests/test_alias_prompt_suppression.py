@@ -142,7 +142,8 @@ class AliasPromptSuppressionTest(unittest.TestCase):
         review = self.review
         review.current_index = 0
         review.pending_accept = None
-        review.last_action = None
+        review.undo_history.clear()
+        review.skipped.clear()
         self._layout_before = copy.deepcopy(review.layout)
         for entry in review.manifest.values():
             entry["status"] = "pending_review"
@@ -167,14 +168,14 @@ class AliasPromptSuppressionTest(unittest.TestCase):
                 flags.get("same_series_group", False),
                 "none",
                 flags.get("known_series", False),
-                flags.get("is_oc", False),
+                flags.get("is_oc", False), review.page_token(),
             )
             if (review.pending_accept or {}).get("stage") == "subreddit":
-                review.on_map_prompt_confirm("once")
+                review.on_map_prompt_confirm("once", review.page_token())
             opened = (review.pending_accept or {}).get("stage") == "character"
             if opened:
                 # Clear it so the queue advances and the next case starts clean.
-                review.on_character_alias_skip()
+                review.on_character_alias_skip(review.page_token())
         return opened, review.manifest[post_id]["status"]
 
     def test_an_unmatched_name_with_nothing_ticked_still_prompts(self):
@@ -250,17 +251,17 @@ class AliasPromptSuppressionTest(unittest.TestCase):
         # Chained: TestSub is unmapped and there is one franchise, so on_accept
         # opens the subreddit panel and on_map_prompt_confirm asks the question.
         with redirect_stdout(StringIO()):
-            review.on_accept(UNMATCHED, FOLDER, False, True, "none", False, False)
+            review.on_accept(UNMATCHED, FOLDER, False, True, "none", False, False, review.page_token())
         self.assertEqual((review.pending_accept or {}).get("stage"), "subreddit",
                          "expected the chained path; the sandbox subreddit is mapped?")
         with redirect_stdout(StringIO()):
-            review.on_map_prompt_confirm("once")
+            review.on_map_prompt_confirm("once", review.page_token())
         self.assertIsNone(review.pending_accept, "chained path: panel opened anyway")
 
         # Direct: two franchises fails `eligible`, so on_accept asks directly.
         self.setUp()
         with redirect_stdout(StringIO()):
-            review.on_accept(UNMATCHED, f"{FOLDER}\nNeon Ward", False, True, "none", False, False)
+            review.on_accept(UNMATCHED, f"{FOLDER}\nNeon Ward", False, True, "none", False, False, review.page_token())
         self.assertIsNone(review.pending_accept, "direct path: panel opened anyway")
 
     def test_the_helper_itself_rejects_each_flag(self):
@@ -283,10 +284,10 @@ class AliasPromptSuppressionTest(unittest.TestCase):
                 with redirect_stdout(StringIO()):
                     review.on_accept(
                         "Sera", FOLDER, flags.get("crossover", False),
-                        flags.get("same_series_group", False), "none", False, False,
+                        flags.get("same_series_group", False), "none", False, False, review.page_token(),
                     )
                     if (review.pending_accept or {}).get("stage") == "subreddit":
-                        review.on_map_prompt_confirm("once")
+                        review.on_map_prompt_confirm("once", review.page_token())
                 self.assertIsNone(review.pending_accept)
                 entry = review.manifest[post_id]
                 self.assertEqual(entry["status"], "approved")

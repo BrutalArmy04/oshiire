@@ -46,7 +46,7 @@ sys.path.insert(0, str(REPO / "src"))
 
 from review_sandbox import ReviewSandbox, build_sandbox, child_environ  # noqa: E402
 
-EXPECTED_OUTPUT_COUNT = 27
+EXPECTED_OUTPUT_COUNT = 34
 
 
 def _build_sandbox(tmp: Path) -> None:
@@ -306,14 +306,19 @@ class RenderContractTest(unittest.TestCase):
         import copy
         state = (
             copy.deepcopy(review.manifest), list(review.queue), review.current_index,
-            copy.deepcopy(review.last_action), review.pending_accept,
+            list(review.skipped), review.pending_accept,
         )
         image_path = Path(review.manifest["t3_test01"]["local_path"])
         image_bytes = image_path.read_bytes() if image_path.exists() else None
 
         def restore():
-            (review.manifest, review.queue, review.current_index,
-             review.last_action, review.pending_accept) = state
+            entries, queue, review.current_index, skipped, review.pending_accept = state
+            # In place: Resolve works on the same manifest object.
+            review.manifest.clear()
+            review.manifest.update(entries)
+            review.queue[:] = queue
+            review.skipped[:] = skipped
+            review.undo_history.clear()
             if image_bytes is not None:
                 image_path.write_bytes(image_bytes)
         return restore
@@ -325,20 +330,20 @@ class RenderContractTest(unittest.TestCase):
         review = self.review
         outputs = review.outputs
         handlers = [
-            ("Skip", lambda: review.on_skip()),
-            ("Reject", lambda: review.on_reject()),
-            ("Undo (after skip)", lambda: (review.on_skip(), review.on_undo())[1]),
-            ("Undo (after reject)", lambda: (review.on_reject(), review.on_undo())[1]),
+            ("Skip", lambda: review.on_skip(review.page_token())),
+            ("Reject", lambda: review.on_reject(review.page_token())),
+            ("Undo (after skip)", lambda: (review.on_skip(review.page_token()), review.on_undo(review.page_token()))[1]),
+            ("Undo (after reject)", lambda: (review.on_reject(review.page_token()), review.on_undo(review.page_token()))[1]),
             ("Accept -> map panel", lambda: review.on_accept(
-                "C", "F", False, False, "none", False, False)),
+                "C", "F", False, False, "none", False, False, review.page_token())),
             ("map prompt confirm", lambda: (
-                review.on_accept("C", "F", False, False, "none", False, False),
-                review.on_map_prompt_confirm("once"))[1]),
+                review.on_accept("C", "F", False, False, "none", False, False, review.page_token()),
+                review.on_map_prompt_confirm("once", review.page_token()))[1]),
             ("character alias skip", lambda: (
-                review.on_accept("C", "F", False, False, "none", False, False),
-                review.on_map_prompt_confirm("once"),
-                review.on_character_alias_skip())[2]),
-            ("empty queue", lambda: (review.on_skip(), review.on_skip())[1]),
+                review.on_accept("C", "F", False, False, "none", False, False, review.page_token()),
+                review.on_map_prompt_confirm("once", review.page_token()),
+                review.on_character_alias_skip(review.page_token()))[2]),
+            ("empty queue", lambda: (review.on_skip(review.page_token()), review.on_skip(review.page_token()))[1]),
         ]
         for label, call in handlers:
             with self.subTest(handler=label):
@@ -382,7 +387,7 @@ class RenderContractTest(unittest.TestCase):
             review.current_index = 0
             with redirect_stdout(StringIO()):
                 render = review.on_accept(
-                    "Typed Character", "Typed Franchise", False, False, "none", False, False,
+                    "Typed Character", "Typed Franchise", False, False, "none", False, False, review.page_token(),
                 )
             self.assertEqual(len(render), EXPECTED_OUTPUT_COUNT)
             self.assertEqual(set(map(id, render)), set(map(id, review.outputs)))
@@ -427,7 +432,7 @@ class RenderContractTest(unittest.TestCase):
         """While a pending accept is open the Undo control becomes an amber
         cancel; once it clears, the amber class is explicitly removed."""
         review = self.review
-        prev_pending, prev_last = review.pending_accept, review.last_action
+        prev_pending = review.pending_accept
         try:
             review.pending_accept = object()  # non-None sentinel
             cancel = review._undo_button()
@@ -436,13 +441,13 @@ class RenderContractTest(unittest.TestCase):
             self.assertEqual(cancel["elem_classes"], ["undo-cancel"])
 
             review.pending_accept = None
-            review.last_action = None
+            review.undo_history.clear()
             normal = review._undo_button()
             self.assertEqual(normal["value"], "Undo last action")
             self.assertIs(normal["interactive"], False)
             self.assertEqual(normal["elem_classes"], [])
         finally:
-            review.pending_accept, review.last_action = prev_pending, prev_last
+            review.pending_accept = prev_pending
 
     # -- Home menu / page navigation ----------------------------------------
     # These replace the earlier sidebar tests: the shell is a home menu of nine
@@ -801,8 +806,8 @@ class RenderContractTest(unittest.TestCase):
         queue_obj = review.queue
         disk = Path("manifest.json")
         original = disk.read_text(encoding="utf-8")
-        prev_idx, prev_last, prev_stale = (review.current_index,
-                                           review.last_action, review._review_stale)
+        prev_idx, prev_stale = review.current_index, review._review_stale
+        review.undo_history.push({"type": "skip", "key": "t3_test01"})
         try:
             data = json.loads(original)
             data["t3_newjob1"] = {
@@ -829,12 +834,14 @@ class RenderContractTest(unittest.TestCase):
             self.assertIn("t3_newjob1", review.manifest)
             self.assertIn("t3_newjob1", review.queue)
             self.assertEqual(review.current_index, 0)
-            self.assertIsNone(review.last_action)
+            # Undo survives a job (and a page change, and a restart).
+            self.assertEqual(review.undo_history.last()["key"], "t3_test01")
             self.assertTrue(review._review_stale)
         finally:
             disk.write_text(original, encoding="utf-8")
             review._reload_after_job()
-            review.current_index, review.last_action = prev_idx, prev_last
+            review.current_index = prev_idx
+            review.undo_history.clear()
             review._review_stale = prev_stale
 
     def test_a_job_refuses_while_a_review_confirmation_is_open(self):

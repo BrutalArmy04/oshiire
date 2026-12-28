@@ -447,8 +447,8 @@ With that in mind, the first end-to-end run looks like this:
    you'll see the images.
 4. **Review** (the big door) — go through a few images: Accept the ones tagged
    correctly, fix the character/franchise fields and then Accept the ones that
-   aren't, Skip anything you're unsure about (it comes back next time). Nothing
-   outside `staging/` is touched yet.
+   aren't, Skip anything you're unsure about (it comes back after the rest).
+   Rejected images move to `data/rejected/`; your archive isn't touched yet.
 5. **Preview filing** (Putting away) — shows a table of where each accepted
    image *would* go, without moving anything. **Read this table.** If a
    franchise or character isn't in `layout.json` yet, it shows up flagged
@@ -541,20 +541,25 @@ The menu, in workflow order:
   something already archived or still in staging (red = near-certain, amber =
   possibly related), and the image's **pixel dimensions** next to the Wallpaper
   control, with a ★ marking any wallpaper target its size suits (never
-  auto-selected — you always pick).
+  auto-selected — you always pick). **Undo** goes back through your last 20
+  accepts and rejects, and the skips between them, even after a restart. A
+  rejected image is kept in `data/rejected/` for 7 days, then deleted the next
+  time Oshiire starts.
 - **Preview filing** (Putting away) — prints the planned moves for every
   `approved` entry without touching files. **Always read it** before File
   images; routing conflicts get flagged here.
 - **Resolve** (Putting away) — only if Preview filing flagged anything (an
   unmapped franchise/character, etc.). Walk through each flagged entry and
   resolve it (map to an existing folder, create a new one, propose a shortname).
+  An image whose folder is set up but doesn't exist yet gets a **Create folder**
+  button.
 - **File images** (Putting away) — re-runs the same routing, this time moving
   files into `ARCHIVE_DIR` and updating the manifest. Afterwards it refreshes
   the duplicate index and the unsave list.
 - **History** (header) — a read-only browser of processed entries, newest
   first, filterable by status, showing where each archived image was filed. No
-  edit controls and it never writes anything. (To revert your most recent
-  decision, use **Undo** in Review instead.)
+  edit controls and it never writes anything. (To revert a recent decision, use
+  **Undo** in Review instead.)
 - **Manage** (header) — **Character Folders** (promote a Known-Series series to
   its own folder, or create a new one), **Sync** (reconcile the archive against
   the manifest), and **Settings** (the five config editors plus the **App** tab

@@ -33,6 +33,7 @@ import runlock
 # load_state) -- the single source of truth for the back-catalogue cursor. The
 # backfill SCRIPT is still run as a child process, never through these.
 import backfill
+from ingest import WALK_MARKER
 from hash_index import DEFAULT_DB
 
 def _script(name):
@@ -526,6 +527,23 @@ def run_lock_busy():
     outside this app's own job (a command-line run) holds data/run.lock, else None.
     The menu greys Ingest / Backfill / File images out with it."""
     return runlock.busy_message()
+
+
+def page_refusal():
+    """Why Review and Resolve can't change anything right now, or None. A run holds
+    its own copy of the manifest and would overwrite whatever they saved."""
+    if running() is not None:
+        return "A job is running, so nothing was changed. Try again when it finishes."
+    busy = run_lock_busy()
+    if busy:
+        return f"{busy} Nothing was changed. Try again when it finishes."
+    return None
+
+
+def full_walk_due():
+    """True when the next Ingest will go through the whole saved list anyway,
+    because an earlier walk didn't finish."""
+    return Path(WALK_MARKER).exists()
 
 
 def ingest_available():

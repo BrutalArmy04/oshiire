@@ -109,6 +109,9 @@ configs against the cwd. Modules:
 - `settings.py` — `data/settings.json` ({"window": …, "theme": …}); missing/bad
   → safe defaults ("browser"/"system"). The ONLY file the app writes as
   preferences; `.env` is never written. No gradio import.
+- `undolog.py` — Review's undo history (`data/undo.json`), the rejected-files
+  folder (`data/rejected/`), and taking back one recorded change to a settings
+  file. No gradio import.
 - `instance.py` — the single-instance lock, and it records the bound server port
   in `data/oshiire.lock` (locked byte beyond EOF so a second process can read the
   port while the lock is held).
@@ -117,6 +120,28 @@ configs against the cwd. Modules:
 - Pages stay mounted and are shown/hidden with the `.page-hidden` CSS class, not
   `visible=` (see gotchas). Colour is driven by role tokens on `:root` with a
   `.dark` override; gradio's own theme vars are remapped to those tokens.
+
+### Pages, shared state and undo (Review and Resolve)
+- **One set of objects.** `resolve.py` owns `manifest`, `layout`,
+  `shortname_entries` and `series_aliases`; `review.py` binds the same objects.
+  Refresh them in place (`clear`/`update`, `[:] =`), never rebind.
+- **Every button that changes something goes through `_on_page`.** Its LAST
+  argument is the page's own token (`page_token()`: the image, the open question,
+  the undo step), held in the browser in a class-hidden textbox (`page_box`). On a
+  mismatch nothing changes and the page is repainted with the reason. It also
+  refuses while a job runs (`jobs.page_refusal`) and holds `resolve.ui_lock`,
+  which `_job_stream` takes to start a job. A new button needs the decorator and
+  `page_box` as its last input.
+- **Re-reading:** before an action, a file changed on disk by something else is
+  re-read (`resolve.refresh_if_changed`). The app's own saves never count:
+  `fsutil.replace` records the signature of what it wrote.
+- **An accept is one unit.** The panels (Known Series code, then subreddit, then
+  character name) only collect answers in `pending_accept`; `_finalize_accept`
+  writes them all, and puts every file back if one write fails.
+- **Undo reverses only its own change**, never a whole file. What was changed again
+  since is left alone and reported; an image filed since is not touched.
+- **Never create the archive root.** Folders are made through
+  `shortname.make_archive_folder`, which refuses when the root is missing.
 
 ## Running the tests
 - Full suite: `python -m unittest discover -s tests` (the opt-in e2e test is
@@ -296,11 +321,14 @@ built in Slice 0, extended by later slices:
   gallery per-image entries; absent on single-image entries.
 - `status` — one of: `pending_review` (awaiting review, or Skipped for later),
   `approved` (Accepted in review; awaits Slice 3's move to the archive),
-  `rejected` (Rejected in review; staging file deleted, record kept for dedup),
+  `rejected` (Rejected in review; file moved to `data/rejected/`, record kept for dedup),
   `download_failed`, `skipped` (auto-skipped at ingest, e.g. non-image).
   Note: a user Skip in the review UI does NOT change status — it stays
   `pending_review` so the entry returns next session. `skipped` is only the
   ingest-time auto-skip.
+- `rejected_at` — when Review rejected it (UTC, ISO). Decides when the kept file
+  expires; Undo removes it. Absent on rejects from before it existed and from other
+  tools. `local_path` still points into `staging/`.
 - `skip_reason` — why an entry was auto-`skipped` at ingest. Null otherwise.
   Distinct from `reason`, which is used only for `download_failed`/`error`
   entries — the two fields are never interchangeable.
@@ -430,19 +458,31 @@ machine, no separate "already tried" flag needed.
 - Three actions:
   - **Skip** → leaves `status: "pending_review"`, keeps the file. Returns next
     session. (Does not write a `skipped` status — that value is ingest-only.)
-  - **Reject** → `status: "rejected"`, DELETES the staging file. Manifest record
-    stays so dedup never re-downloads it.
+  - **Reject** → `status: "rejected"` + `rejected_at`, MOVES the staging file to
+    `data/rejected/<manifest key><ext>`. Manifest record stays so dedup never
+    re-downloads it. The move comes first and is reversed if the save fails.
   - **Accept** → `status: "approved"`, KEEPS the file in staging. Records the
     human-confirmed character(s)/franchise(s)/crossover. Does NOT move the file —
     the physical move to the sorted archive is Slice 3.
-- Only Reject deletes a file. Provide an **Undo last action** that reverts the
-  previous Skip/Reject/Accept (including restoring a just-deleted file), since
-  Reject is destructive.
+- Rejected files are deleted only at app start, more than 7 days after
+  `rejected_at` (`undolog.tidy_rejected`, which first puts right a reject or undo
+  a crash cut in half). A file there that matches no rejected entry is left alone.
+  No other tool may treat `data/rejected/` as staging. (`tombstones.py sweep
+  --reject` still deletes at once.)
+- **Undo last action** goes back in order through the last 20 Accepts and Rejects,
+  across restarts. Skips sit in order between them and never push one out. If a
+  rejected file is gone, Undo changes nothing, says why and drops that step: an
+  entry never returns to pending without its file.
+- Skipped images come round again after the unseen ones, on opening Review or from
+  the end screen's "Review skipped images".
+- A normal Accept clears any older `archive_override`.
 - INVARIANT: the UI makes no network calls and does no downloading. It only reads
-  images, reads/writes the manifest, and (on Reject) deletes staging files.
+  images, reads/writes the manifest, and moves files between staging and
+  `data/rejected/`.
   (Reading the archive pHash index and archive thumbnails is local file I/O and
   does not breach this — it never writes anything under `ARCHIVE_DIR`.)
-- Show a clear "all reviewed" state when no `pending_review` entries remain.
+- Show a clear "all reviewed" state only when no `pending_review` entries remain;
+  otherwise the end screen says how many are still waiting.
 ### Duplicate detection (`imagemeta.py`)
 Post-ID dedup can't catch the same artwork saved from two different subreddits;
 a perceptual hash can. `imagemeta.py` owns the pHash/dimension cache and the
@@ -562,7 +602,8 @@ Split into two slices:
     in `Others/Known Series/`, overriding its franchise's normal `layout.json`
     routing. On Accept, reuses an existing shortname-file entry for the
     franchise if one matches (see the shortname-matching rules below), else
-    proposes and saves a new collision-checked code. Sets a per-image
+    proposes and saves a new collision-checked code, or asks for one when none can
+    be proposed (e.g. a Japanese name). Without a franchise it isn't accepted. Sets a per-image
     `archive_override: "known_series"` manifest field — never touches the
     franchise's global `layout.json` mapping. Undo reverts both the manifest
     field and any new shortname-file line it wrote. **Keep this control even
@@ -582,10 +623,12 @@ Split into two slices:
     for a dry run) own the writes: layout.json only, one atomic save_layout;
     the shortname file is NEVER written — the `_CODE` legend stays the
     permanent decoder for the suffix already-filed images carry. No file
-    under ARCHIVE_DIR moves; the UI reports how many archived images to drag
+    under ARCHIVE_DIR moves, but the new folder is created when the archive is
+    reachable (otherwise the page says it wasn't); the UI reports how many archived images to drag
     across, and the Sync tab reconciles them.
   - **Flag-resolution pass (`resolve.py`)** — a companion screen (not part of
     Slice 2's UI) that presents each `flag`ged `approved` entry one at a time
+    (including `missing_directory`, with a "Create folder" button)
     and offers the fix scoped to why `archive.py` flagged it: map/create a
     franchise folder, map/create a character subfolder, or propose a
     shortname. Also offers a per-image `archive_override: "unknown_source"`

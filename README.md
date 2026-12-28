@@ -254,6 +254,9 @@ Built since the first release:
   something already archived or still in staging raises a banner at review
   time — red for near-certain, amber for the uncertain band — with a one-click
   reject.
+- **Undo that lasts.** Review can take back your last 20 accepts and rejects,
+  even after a restart. Rejected images wait in `data/rejected/` for 7 days
+  before they are deleted.
 - **Read-only history browser** (`history.py`) for looking up past decisions.
 - **In-app Settings tab.** The review UI is now tabbed, so config that used to
   mean hand-editing JSON is editable from the browser. Sub-tabs cover the whole
