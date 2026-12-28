@@ -206,6 +206,17 @@ def parse_unsave_count(line):
     return {"safe": int(match.group(1))}
 
 
+# archive.py --apply ends with one "OSHIIRE_LEFTOVERS total=<n>" line: images it
+# filed whose staging file could not be deleted.
+_LEFTOVERS_RE = re.compile(r"^OSHIIRE_LEFTOVERS total=(\d+)$")
+
+
+def parse_leftovers(line):
+    """The leftover count as an int for an OSHIIRE_LEFTOVERS line, else None."""
+    match = _LEFTOVERS_RE.match(line.strip())
+    return int(match.group(1)) if match else None
+
+
 # --------------------------------------------------------------------------- #
 # Single-job lock
 # --------------------------------------------------------------------------- #

@@ -1436,6 +1436,37 @@ class RenderContractTest(unittest.TestCase):
             self.assertEqual(counter["n"], 0)  # export never reloads the manifest
         self.assertIsNone(review.jobs.running())
 
+    def test_file_images_result_shows_staging_leftovers(self):
+        """archive.py's OSHIIRE_LEFTOVERS line becomes the result's second line,
+        never a log line, and says nothing when there are none."""
+        review = self.review
+        for count, expected in ((0, None), (1, "1 staging file couldn't be deleted"),
+                                (2, "2 staging files couldn't be deleted")):
+            script = self._job_script("ph_leftovers.py", f"""
+                print("Applied: moved 3")
+                print("OSHIIRE_LEFTOVERS total={count}")
+            """)
+            with self._stub_reload():
+                last = list(self._ingest_stream(
+                    [review.jobs.Step("Archive apply", [script], "stop")],
+                    run_btn=review.archive_apply_run_btn, run_label="Apply",
+                    back_btn=review.archive_apply_back_btn,
+                    status_md=review.archive_apply_status_md,
+                    log_box=review.archive_apply_log_box, name="Archive apply",
+                    writes_manifest=True, job_key="file_images",
+                    result_group=review.archive_apply_result_group,
+                    seal_html=review.archive_apply_seal,
+                    result_text=review.archive_apply_result_text,
+                    primary_btn=review.archive_apply_primary_btn,
+                    log_acc=review.archive_apply_log_acc,
+                ))[-1]
+            text = last[review.archive_apply_result_text]
+            if expected:
+                self.assertIn(expected, text)
+            else:
+                self.assertNotIn("staging", text)
+            self.assertNotIn("OSHIIRE_LEFTOVERS", last[review.archive_apply_log_box])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

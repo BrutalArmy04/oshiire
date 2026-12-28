@@ -15,7 +15,7 @@ ARCHIVE_DIR. Its only output is the index file (default `data/archive_index.db`)
 which lives under the project dir, never inside ARCHIVE_DIR, and is gitignored.
 
 Usage:
-    python src/hash_index.py build [--hash-size 8] [--db data/archive_index.db]
+    python src/hash_index.py build [--hash-size 8] [--db data/archive_index.db] [--prune]
     python src/hash_index.py lookup <image_path> [-n 5] [--db data/archive_index.db]
 """
 import argparse
@@ -26,7 +26,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 from dotenv import load_dotenv
 
@@ -46,6 +46,11 @@ IMAGE_EXTENSIONS = frozenset(
 MTIME_EPSILON = 1e-4
 
 COMMIT_EVERY = 500  # flush a batch of inserts this often, so a crash resumes cleanly
+
+# `build` refuses to prune more rows than the larger of these two unless --prune
+# is given: a big gap looks more like a half-visible drive than like deletions.
+PRUNE_ALWAYS_OK = 100
+PRUNE_MAX_PERCENT = 1
 
 
 @dataclass
@@ -275,9 +280,10 @@ def remove_indexed_file(db_path: Path, rel_path: str) -> bool:
 
     Same best-effort contract as the two above -- never creates the index,
     False when the db or the row is absent, warn-not-raise on SQLite errors.
-    Nothing calls this automatically: sync.py REPORTS vanished files and
-    leaves the decision to the user, since a file missing from the walk is
-    just as likely an unmounted drive as a deletion.
+    Nothing calls this automatically: sync.py only REPORTS vanished files.
+    `build` prunes missing rows itself, behind its own checks (find_prunable),
+    since a file missing from the walk is just as likely an unmounted drive as
+    a deletion.
     """
     if not db_path.exists() or not rel_path:
         return False
@@ -328,10 +334,12 @@ def load_existing(conn: sqlite3.Connection) -> dict[str, tuple[int, float]]:
 # --------------------------------------------------------------------------- #
 # Walk
 # --------------------------------------------------------------------------- #
-def iter_image_files(root: Path) -> Iterator[Path]:
+def iter_image_files(
+    root: Path, onerror: Optional[Callable[[OSError], None]] = None
+) -> Iterator[Path]:
     """Yield every candidate image file under root, recursively. Read-only: this
     only stats/reads directory entries, never modifies them."""
-    for dirpath, _dirnames, filenames in os.walk(root):
+    for dirpath, _dirnames, filenames in os.walk(root, onerror=onerror):
         for name in filenames:
             if Path(name).suffix.lower() in IMAGE_EXTENSIONS:
                 yield Path(dirpath) / name
@@ -367,9 +375,46 @@ def _print_progress(done: int, total: int, started: float, *, final: bool = Fals
 
 
 # --------------------------------------------------------------------------- #
+# Prune
+# --------------------------------------------------------------------------- #
+def _is_not_found(exc: OSError) -> bool:
+    """Only a plain "no such file/path". Windows also maps network-path failures
+    to FileNotFoundError, and those are a drive problem, not a deletion."""
+    return isinstance(exc, FileNotFoundError) and getattr(exc, "winerror", None) in (None, 2, 3)
+
+
+def find_prunable(archive_dir: Path, known: set, seen: set, walk_errors: list,
+                  over_limit_ok: bool = False) -> tuple[list, Optional[str]]:
+    """Which of the `known` rel_paths are really gone: (rows to drop, None), or
+    ([], reason) when the scan can't be trusted enough to drop anything."""
+    if walk_errors:
+        return [], (f"{len(walk_errors)} folder(s) could not be read "
+                    f"(first: {walk_errors[0]})")
+    if not seen:
+        return [], "the scan found no image files at all"
+
+    gone = []
+    for rel_path in sorted(known - seen):
+        try:
+            os.stat(archive_dir / rel_path)
+        except OSError as exc:
+            if not _is_not_found(exc):
+                return [], f"could not check {rel_path} ({exc})"
+            gone.append(rel_path)
+
+    over_limit = len(gone) > PRUNE_ALWAYS_OK and len(gone) * 100 > len(known) * PRUNE_MAX_PERCENT
+    if over_limit and not over_limit_ok:
+        return [], (f"{len(gone):,} of {len(known):,} indexed files are missing, over the "
+                    f"{PRUNE_MAX_PERCENT}% limit. If you really removed them, run "
+                    "`python src/hash_index.py build --prune`")
+    return gone, None
+
+
+# --------------------------------------------------------------------------- #
 # Build
 # --------------------------------------------------------------------------- #
-def build_index(archive_dir: Path, db_path: Path, hash_size: int) -> None:
+def build_index(archive_dir: Path, db_path: Path, hash_size: int,
+                prune_over_limit: bool = False) -> None:
     if db_path.resolve() == archive_dir.resolve() or db_path.resolve().is_relative_to(
         archive_dir.resolve()
     ):
@@ -386,7 +431,9 @@ def build_index(archive_dir: Path, db_path: Path, hash_size: int) -> None:
     existing = load_existing(conn)
 
     print(f"Scanning {archive_dir} for images ...")
-    all_files = list(iter_image_files(archive_dir))
+    known = set(existing)  # the rows from before this run; `existing` grows below
+    walk_errors = []
+    all_files = list(iter_image_files(archive_dir, onerror=walk_errors.append))
     total = len(all_files)
     print(f"Found {total:,} candidate image files. {len(existing):,} already indexed.\n")
 
@@ -438,6 +485,16 @@ def build_index(archive_dir: Path, db_path: Path, hash_size: int) -> None:
 
         conn.commit()
         _print_progress(total, total, started, final=True)
+
+        seen = {path.relative_to(archive_dir).as_posix() for path in all_files}
+        gone, not_pruned = find_prunable(
+            archive_dir, known, seen, walk_errors, prune_over_limit)
+        conn.executemany("DELETE FROM images WHERE rel_path = ?", [(rel,) for rel in gone])
+        conn.commit()
+        for rel in gone:
+            del existing[rel]
+        if not_pruned:
+            print(f"\nKept every row, no pruning: {not_pruned}.", file=sys.stderr)
     except KeyboardInterrupt:
         conn.commit()  # keep the partial batch so a re-run resumes here
         _print_progress(indexed + skipped + failed, total, started, final=True)
@@ -448,7 +505,8 @@ def build_index(archive_dir: Path, db_path: Path, hash_size: int) -> None:
     conn.close()
     print(
         f"\nDone. indexed {indexed:,}  |  skipped (already current) {skipped:,}  "
-        f"|  failed {failed:,}  |  total rows now {len(existing):,}"
+        f"|  failed {failed:,}  |  pruned (file gone) {len(gone):,}  "
+        f"|  total rows now {len(existing):,}"
     )
     print(f"Index written to {db_path.resolve()}")
 
@@ -532,6 +590,12 @@ def main() -> None:
     )
     p_build.add_argument("--db", type=Path, default=DEFAULT_DB, help=f"Index path (default {DEFAULT_DB}).")
 
+    p_build.add_argument(
+        "--prune", action="store_true",
+        help=f"Drop rows for missing files even when more than {PRUNE_MAX_PERCENT}%% of the index "
+             "is missing. Never overrides an unreadable folder or an empty scan.",
+    )
+
     p_lookup = sub.add_parser("lookup", help="Find the nearest archive images to a given image.")
     p_lookup.add_argument("image", type=Path, help="Image to look up.")
     p_lookup.add_argument("-n", "--top", type=int, default=5, help="How many matches (default 5).")
@@ -542,7 +606,7 @@ def main() -> None:
 
     if command == "build":
         archive_dir = get_archive_dir()
-        build_index(archive_dir, args.db, args.hash_size)
+        build_index(archive_dir, args.db, args.hash_size, prune_over_limit=args.prune)
     elif command == "lookup":
         if not args.image.exists():
             print(f"Image not found: {args.image}", file=sys.stderr)

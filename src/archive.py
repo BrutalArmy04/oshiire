@@ -6,13 +6,14 @@ destination directory; anything that doesn't resolve to an existing folder is
 flagged for Slice 3b's review UI instead.
 """
 import argparse
+import filecmp
 import json
 import os
 import re
 import shutil
 import sqlite3
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -448,11 +449,88 @@ def _record_in_index(dest_path: Path, dest_rel: str, entry: dict) -> int:
     return 1 if written else 0
 
 
-def apply_moves(manifest: dict, rows) -> int:
+# Save the manifest this often during an apply, so a hard kill (where no
+# `finally` runs) can only leave this many files' records behind.
+SAVE_EVERY = 25
+
+
+@dataclass
+class ApplyProgress:
+    """What an apply run has done so far. The caller passes it in so the numbers
+    survive an exception."""
+    moved: int = 0
+    copied: set = field(default_factory=set)       # dest_rel of each wallpaper copy made
+    leftovers: list = field(default_factory=list)  # filed, but still in staging too
+    manifest_saved: bool = False
+
+
+class _NewFileCopy:
+    """shutil.copy2 that never overwrites, and remembers whether IT created the
+    destination -- the only case in which a failed write may be cleaned up."""
+
+    def __init__(self):
+        self.created = False
+
+    def __call__(self, src, dst):
+        with open(dst, "xb"):
+            self.created = True
+        return shutil.copy2(src, dst)
+
+
+def _settle_failed_write(source: Path, dest: Path, created: bool) -> bool:
+    """After a move or copy raised: True when `dest` is nevertheless a complete
+    copy of `source`. A partial file is deleted only when this run created it
+    and the source is still there to compare with; anything uncertain is left
+    in place and reported."""
+    if not os.path.lexists(dest):
+        return False
+    if not created:
+        print(f"  warning: left {dest} alone: this run did not create it by copying. "
+              "Check it by hand.", file=sys.stderr)
+        return False
+    try:
+        complete = filecmp.cmp(source, dest, shallow=False)
+    except OSError as exc:
+        print(f"  warning: could not check {dest} against {source} ({exc}). "
+              "Nothing was deleted; the archive copy may be incomplete.", file=sys.stderr)
+        return False
+    if complete:
+        return True
+    try:
+        os.unlink(dest)
+        print(f"  removed the partial file {dest}", file=sys.stderr)
+    except OSError as exc:
+        print(f"  warning: could not remove the partial file {dest}: {exc}", file=sys.stderr)
+    return False
+
+
+def owed_wallpaper_copies(rows, progress: ApplyProgress) -> list:
+    """Planned wallpaper copies whose main image is archived but whose copy was
+    not made. Later runs only look at approved entries, so nothing retries these."""
+    return [
+        row for row in rows
+        if row["outcome"] in ("copy", "copy_missing_directory")
+        and row["entry"].get("status") == "archived"
+        and row.get("dest_rel") not in progress.copied
+    ]
+
+
+def apply_moves(manifest: dict, rows, progress: Optional[ApplyProgress] = None) -> int:
     """Execute the planned rows. Returns how many files were added to the pHash
     index along the way (see _record_in_index)."""
+    progress = ApplyProgress() if progress is None else progress
+    try:
+        return _apply_rows(manifest, rows, progress)
+    finally:
+        progress.manifest_saved = False
+        save_manifest(manifest)
+        progress.manifest_saved = True
+
+
+def _apply_rows(manifest: dict, rows, progress: ApplyProgress) -> int:
     now = datetime.now(timezone.utc).isoformat()
     indexed = 0
+    operations = 0
 
     for row in rows:
         entry = row["entry"]
@@ -463,13 +541,27 @@ def apply_moves(manifest: dict, rows) -> int:
                     f"Refusing to overwrite existing file at {row['dest_path']} "
                     f"(post_id={row['post_id']}) -- this should have been caught during planning."
                 )
-            shutil.move(str(row["local_path"]), str(row["dest_path"]))
+            interrupt = None
+            copier = _NewFileCopy()
+            try:
+                shutil.move(str(row["local_path"]), str(row["dest_path"]), copy_function=copier)
+            except BaseException as exc:
+                if not _settle_failed_write(row["local_path"], row["dest_path"], copier.created):
+                    raise
+                progress.leftovers.append(row["local_path"])
+                print(f"  warning: {row['post_id']} was filed, but its staging file could not "
+                      f"be deleted: {row['local_path']} ({exc})", file=sys.stderr)
+                if not isinstance(exc, Exception):  # Ctrl-C: record this file, then stop
+                    interrupt = exc
             entry["status"] = "archived"
             entry["archive_path"] = row["dest_rel"]
             entry["archived_at"] = now
             entry.pop("archive_flag", None)
             entry.pop("archive_flag_detail", None)
             entry.pop("archive_flag_at", None)
+            progress.moved += 1
+            if interrupt is not None:
+                raise interrupt
             indexed += _record_in_index(row["dest_path"], row["dest_rel"], entry)
         elif row["outcome"] == "flag":
             entry["archive_flag"] = row["flag_reason"]
@@ -481,19 +573,55 @@ def apply_moves(manifest: dict, rows) -> int:
                     f"Refusing to overwrite existing wallpaper copy at {row['dest_path']} "
                     f"(post_id={row['post_id']}) -- this should have been caught during planning."
                 )
-            shutil.copy2(str(row["source_path"]), str(row["dest_path"]))
+            interrupt = None
+            copier = _NewFileCopy()
+            try:
+                copier(str(row["source_path"]), str(row["dest_path"]))
+            except BaseException as exc:
+                if not _settle_failed_write(row["source_path"], row["dest_path"], copier.created):
+                    raise
+                if not isinstance(exc, Exception):
+                    interrupt = exc
             entry.setdefault("wallpaper_paths", []).append(row["dest_rel"])
+            progress.copied.add(row["dest_rel"])
+            if interrupt is not None:
+                raise interrupt
             # A wallpaper copy is a second archive file of the same artwork, so
             # it belongs in the index too -- otherwise a `build` sweep would add
             # it later anyway and the two halves would disagree in between.
             # find_duplicates collapses the copies back into one banner.
             indexed += _record_in_index(row["dest_path"], row["dest_rel"], entry)
-        # "missing_file"/"copy_missing_directory" rows: nothing to write,
-        # entry stays approved (or archived, for a copy still pending its
-        # wallpaper directory) for a future run to pick up.
+        # "missing_file"/"copy_missing_directory" rows: nothing to write. A
+        # missing_file entry stays approved for a future run. A copy whose
+        # wallpaper directory is missing is NOT retried once its main image is
+        # archived, because plan_moves only looks at approved entries.
 
-    save_manifest(manifest)
+        if row["outcome"] in ("move", "copy"):
+            operations += 1
+            if operations % SAVE_EVERY == 0:
+                save_manifest(manifest)
+
     return indexed
+
+
+def print_stopped(rows, progress: ApplyProgress, exc: BaseException) -> None:
+    """Explain an apply run that stopped early. The headline comes last because
+    the app shows a failed step's last line as the reason."""
+    planned = sum(1 for r in rows if r["outcome"] == "move")
+    owed = owed_wallpaper_copies(rows, progress)
+    if owed:
+        print(f"\nWallpaper copies still owed ({len(owed)}). The main image is archived, so a "
+              "later run will NOT retry these; make them by hand:", file=sys.stderr)
+        for row in owed:
+            target = (row["dest_display"] if row["outcome"] == "copy"
+                      else row["note"])
+            print(f"  {row['post_id']}: {row['entry']['archive_path']} -> {target}",
+                  file=sys.stderr)
+    if not progress.manifest_saved:
+        print("\nWARNING: manifest.json could not be saved. Files moved since its last save "
+              "are in the archive but still recorded as approved.", file=sys.stderr)
+    print(f"\nStopped early: filed {progress.moved} of {planned} image(s), staging leftovers "
+          f"{len(progress.leftovers)}. {type(exc).__name__}: {exc}", file=sys.stderr)
 
 
 def get_archive_dir() -> Path:
@@ -569,13 +697,21 @@ def main() -> None:
 
     if args.apply:
         actionable = [r for r in rows if r["outcome"] in ("move", "flag", "copy")]
-        indexed = apply_moves(manifest, actionable)
+        progress = ApplyProgress()
+        try:
+            indexed = apply_moves(manifest, actionable, progress)
+        except (Exception, KeyboardInterrupt) as exc:
+            sys.stdout.flush()
+            print_stopped(rows, progress, exc)
+            sys.exit(1)
         moved = sum(1 for r in actionable if r["outcome"] == "move")
         flagged = sum(1 for r in actionable if r["outcome"] == "flag")
         copied = sum(1 for r in actionable if r["outcome"] == "copy")
         print()
-        print(f"Applied: moved {moved}, flagged {flagged}, wallpaper-copied {copied}.")
+        print(f"Applied: moved {moved}, flagged {flagged}, wallpaper-copied {copied}, "
+              f"staging leftovers {len(progress.leftovers)}.")
         print(f"Duplicate index: {indexed} new file(s) recorded in {DEFAULT_DB}.")
+        print(leftovers_line(len(progress.leftovers)))
     else:
         print()
         print("Dry-run only -- nothing was moved. Re-run with --apply to perform these moves.")
@@ -590,6 +726,12 @@ def summary_line(rows) -> str:
     moves = sum(1 for r in rows if r["outcome"] == "move")
     flagged = sum(1 for r in rows if r["outcome"] == "flag")
     return f"OSHIIRE_SUMMARY moves={moves} flagged={flagged}"
+
+
+def leftovers_line(count: int) -> str:
+    """The apply run's machine-readable last line, read by the app's File images
+    page (jobs.parse_leftovers) and hidden from its log."""
+    return f"OSHIIRE_LEFTOVERS total={int(count)}"
 
 
 # The Preview filing page renders the plan as a real table rather than parsing

@@ -4,6 +4,24 @@ All notable changes to Oshiire are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-28
+
+**Action required:** The unsave list could include posts Oshiire had not saved. If you use Free up saved space, make a new list before you unsave anything else: open Manage → Free up saved space and press "Make the list". Then press Clear in the Oshiire panel on Reddit, so the old list is gone, and load the new `data/unsave_list.json`.
+
+### Fixed
+- The unsave list now leaves out posts where the page loaded but no image was found, posts that looked removed once but gave a different result later, and any post with an image that isn't in your archive yet or that you rejected.
+- If filing stops partway, images already filed are now recorded as filed. Before, a failure could leave them in the archive but still waiting to be filed.
+- A file that was only partly copied when filing failed is removed from the archive, and the original stays in staging. Files that were already there are never touched.
+- The duplicate check no longer matches new images against files you have deleted from your archive. If a drive looks unavailable, or a lot of files are missing at once, it keeps everything and says why.
+- Sync no longer mistakes a wallpaper copy for the main image when the main image is missing. It reports the image as not found and says where the copy is.
+
+### Changed
+- If an image is filed but its staging file can't be deleted, filing carries on, and the File images result shows how many were left behind.
+- If filing stops early, the log says how many images were filed and lists any wallpaper copies you still need to make by hand.
+
+### Added
+- `python src/hash_index.py build --prune` clears missing files from the duplicate check even when there are a lot of them.
+
 ## [1.1.0] - 2026-11-23
 
 **Action required:** Reddit ended RSS feeds on 13 November 2026, so Oshiire now reads your saved list while logged in. Enter your Reddit username and login cookie in Manage → Settings → App → Change setup. Your old feed link is no longer used. Oshiire opens the setup window once on its own if you are coming from an earlier version.

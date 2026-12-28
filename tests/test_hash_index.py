@@ -31,16 +31,21 @@ read or written.
     python -m unittest discover -s tests
     python tests/test_hash_index.py
 """
+import io
+import os
 import shutil
 import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
+import hash_index  # noqa: E402
 from hash_index import (  # noqa: E402
     DEFAULT_HASH_SIZE,
     get_indexed_rel_paths,
@@ -193,6 +198,128 @@ class GetIndexedRelPathsTest(IndexWriterTestCase):
         # Indistinguishable from an empty index on purpose: a user who has
         # never run `build` must not be a special case for any caller.
         self.assertEqual(get_indexed_rel_paths(self.tmp / "no-such-index.db"), set())
+
+
+class BuildPruneTest(IndexWriterTestCase):
+    """`build` drops rows for deleted files, but never mistakes a drive problem
+    for a deletion."""
+
+    def setUp(self):
+        super().setUp()
+        self.archive = self.tmp / "archive"
+        self.archive.mkdir()
+
+    def add_files(self, *rels):
+        for rel in rels:
+            path = self.archive / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x")
+
+    def seed_missing(self, count):
+        conn = sqlite3.connect(self.db)
+        conn.executemany(hash_index.INSERT_SQL, [
+            (f"gone/{i}.jpg", HASH_B, 1, 1.0, 8, 8, "then") for i in range(count)])
+        conn.commit()
+        conn.close()
+
+    def build(self, prune=False):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(hash_index, "compute_phash", return_value=(HASH_A, 8, 8)), \
+                redirect_stdout(out), redirect_stderr(err):
+            hash_index.build_index(self.archive, self.db, DEFAULT_HASH_SIZE, prune)
+        return out.getvalue(), err.getvalue()
+
+    def gone_rows(self):
+        return sum(rel.startswith("gone/") for rel in get_indexed_rel_paths(self.db))
+
+    def test_missing_files_are_pruned_and_the_rest_kept(self):
+        self.add_files("keep.jpg", "sub/also.png")
+        self.seed_missing(3)
+        out, err = self.build()
+        self.assertEqual(get_indexed_rel_paths(self.db), {"keep.jpg", "sub/also.png"})
+        self.assertIn("pruned (file gone) 3", out)
+        self.assertNotIn("no pruning", err)
+
+    def test_walk_error_blocks_pruning_even_with_the_flag(self):
+        self.add_files("ok/a.jpg", "broken/b.jpg")
+        self.build()
+        self.seed_missing(2)
+        real_scandir = os.scandir
+
+        def scandir(path):
+            if Path(path).name == "broken":
+                raise OSError("the drive hiccuped")
+            return real_scandir(path)
+        for prune in (False, True):
+            with mock.patch("os.scandir", scandir):
+                _out, err = self.build(prune)
+            self.assertIn("no pruning: 1 folder(s) could not be read", err)
+            self.assertEqual(self.gone_rows(), 2)
+            self.assertIn("broken/b.jpg", get_indexed_rel_paths(self.db))
+
+    def test_empty_scan_blocks_pruning_even_with_the_flag(self):
+        self.seed_missing(2)
+        for prune in (False, True):
+            _out, err = self.build(prune)
+            self.assertIn("found no image files", err)
+            self.assertEqual(self.gone_rows(), 2)
+
+    def test_uncheckable_path_blocks_pruning_even_with_the_flag(self):
+        self.add_files("keep.jpg")
+        self.seed_missing(2)
+        real_stat = os.stat
+        network_gone = FileNotFoundError(2, "The network path was not found")
+        network_gone.winerror = 53
+        for error in (PermissionError("denied"), network_gone):
+            def stat(path, *args, **kwargs):
+                if str(path).endswith("1.jpg"):
+                    raise error
+                return real_stat(path, *args, **kwargs)
+            for prune in (False, True):
+                with mock.patch("os.stat", stat):
+                    _out, err = self.build(prune)
+                self.assertIn("no pruning: could not check gone/1.jpg", err)
+                self.assertEqual(self.gone_rows(), 2)
+
+    def test_file_the_walk_missed_is_kept(self):
+        self.add_files("seen.jpg", "missed.jpg")
+        self.build()
+        with mock.patch.object(hash_index, "iter_image_files",
+                               lambda root, onerror=None: iter([root / "seen.jpg"])):
+            self.build()
+        self.assertEqual(get_indexed_rel_paths(self.db), {"seen.jpg", "missed.jpg"})
+
+    def test_minimum_of_100_applies_to_a_small_index(self):
+        self.add_files("keep.jpg")
+        self.seed_missing(100)
+        self.build()
+        self.assertEqual(self.gone_rows(), 0)
+
+    def test_over_the_limit_needs_the_flag(self):
+        self.add_files("keep.jpg")
+        self.seed_missing(101)
+        _out, err = self.build()
+        self.assertEqual(self.gone_rows(), 101)
+        self.assertIn("101 of 101 indexed files are missing", err)
+        self.assertIn("--prune", err)
+        self.build(prune=True)
+        self.assertEqual(self.gone_rows(), 0)
+
+    def test_one_percent_boundary_on_a_large_index(self):
+        known = {f"f{i}.jpg" for i in range(20000)}
+        for missing, blocked in ((200, False), (201, True)):
+            seen = {f"f{i}.jpg" for i in range(missing, 20000)}
+            gone, reason = hash_index.find_prunable(self.archive, known, seen, [])
+            self.assertEqual(len(gone), 0 if blocked else missing)
+            self.assertEqual(reason is not None, blocked)
+
+    def test_flag_reaches_build_from_the_command_line(self):
+        for extra, expected in (([], False), (["--prune"], True)):
+            with mock.patch.object(sys, "argv", ["hash_index.py", "build", *extra]), \
+                    mock.patch.object(hash_index, "get_archive_dir", return_value=self.archive), \
+                    mock.patch.object(hash_index, "build_index") as build:
+                hash_index.main()
+            self.assertEqual(build.call_args.kwargs["prune_over_limit"], expected)
 
 
 if __name__ == "__main__":

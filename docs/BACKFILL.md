@@ -171,6 +171,17 @@ Three things keep it current, and all three are needed:
 
 Run `src/hash_index.py build` yourself after any large manual import.
 
+`build` also drops rows for files you have deleted or moved. It skips that, drops
+nothing and says why if:
+
+- a folder or a missing file's path could not be read, **or**
+- the scan found no images at all, **or**
+- more than 1% of the indexed files are missing (and more than 100 of them).
+
+The first two usually mean the drive isn't fully available. If you really did
+remove that many files, `python src/hash_index.py build --prune` lifts the third
+limit. It never lifts the other two.
+
 ---
 
 ## Step 2: calibrate your own thresholds
@@ -411,18 +422,28 @@ This builds `data/unsave_list.json` — a flat array of bare post ids that are
 
 An id is emitted only if:
 
-- it is in the manifest in **any** status (including `rejected` — you decided
-  about it, which is the point), **or**
+- every manifest entry for the post is `archived` (a gallery has one entry per
+  image, and all of them must be filed), **or**
 - the backfill log recorded it `owned` — the image is already in your archive,
-  and since owned posts get no manifest entry, the log is the only record, **or**
-- the log recorded it `dead` for a reason that means genuinely gone: `removed`,
-  `no_image`, `gallery_no_images`.
+  and since owned posts usually get no manifest entry, the log is the only
+  record, **or**
+- its **latest** fetch in the log says `dead` / `removed`: Reddit rendered the
+  page without the post. An earlier `removed` stops counting as soon as a later
+  fetch gets any other result. `manifest_skip` lines are not fetches and are
+  ignored here.
 
-An id is **withheld** if the log ever recorded it `failed`, or `dead` with reason
-`fetch_failed`. Those are transient — the post may be perfectly alive and simply
-not captured yet. A taint wins even if the post is otherwise in the manifest: a
-gallery can have one image captured and a sibling that failed, and unsaving it
-would lose the retry.
+`no_image` and `gallery_no_images` do **not** count. The page loaded, so the
+post may still be live; the sweep just found nothing in it to import.
+
+An id is **withheld**, whatever the rules above say, if either:
+
+- **the manifest has any entry for the post that is not `archived`** —
+  `pending_review`, `approved`, `skipped`, `download_failed`, and `rejected` too.
+  The manifest outranks the log, so an `owned` or `removed` line can't override it.
+- **the log ever recorded it `failed`, or `dead` with reason `fetch_failed`.**
+  Those are transient — the post may be perfectly alive and simply not captured
+  yet. This wins even if the post is fully archived: a gallery can have one image
+  captured and a sibling that failed, and unsaving it would lose the retry.
 
 ### Then run the userscript
 
@@ -586,8 +607,10 @@ These look alike in the summary and mean different things:
 | `tombstone` | Downloaded fine, but the image is a host's "removed" placeholder. | No, but the source link is in the log |
 | `failed` | Download or hash failed after the fetch reached the post. | Sometimes; re-run the row with `--offset` |
 
-Only `fetch_failed` is automatically re-queued. `failed` and `fetch_failed` are
-also the two that keep their post ids *out* of the unsave whitelist.
+Only `fetch_failed` is automatically re-queued. `failed` and `fetch_failed` also
+keep a post *out* of the unsave whitelist for good. Of the other rows, only
+`removed` can put a post *on* it, and only while it is the post's latest fetch
+result.
 
 To see what is actually failing and why:
 

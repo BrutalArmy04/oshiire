@@ -100,6 +100,20 @@ class UnsaveCountTest(unittest.TestCase):
         self.assertEqual(export_unsave_list.count_line(0), "OSHIIRE_UNSAVE total=0")
 
 
+class LeftoversTest(unittest.TestCase):
+    """The staging-leftover count the File images page reads."""
+
+    def test_archive_line_round_trips(self):
+        import archive
+        for n in (0, 3):
+            self.assertEqual(jobs.parse_leftovers(archive.leftovers_line(n)), n)
+
+    def test_ignores_everything_else(self):
+        for line in ("", "staging leftovers 3", "OSHIIRE_LEFTOVERS total=",
+                     "OSHIIRE_UNSAVE total=1"):
+            self.assertIsNone(jobs.parse_leftovers(line), line)
+
+
 class ExportUnsaveStepsTest(unittest.TestCase):
     def test_single_read_only_step(self):
         steps = jobs.export_unsave_steps()

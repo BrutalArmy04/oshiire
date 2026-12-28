@@ -419,6 +419,68 @@ class WallpaperCopyTest(SyncTestCase):
         # And the copy is oshiire's own file, so it is not "untracked" either.
         self.assertEqual(plan.untracked, [])
 
+    def vanished_detail(self, key):
+        """The detail of `key`, asserting it is VANISHED and never applied."""
+        self.save()
+        plan = self.plan()
+        self.assertEqual(self.buckets(plan)[key], sync.VANISHED)
+        before = self.manifest_path.read_bytes()
+        self.assertEqual(self.apply(plan).moved, 0)
+        self.assertEqual(self.manifest_path.read_bytes(), before)
+        return next(item.detail for item in plan.items if item.key == key)
+
+    def test_only_a_wallpaper_copy_left_is_vanished(self):
+        self.entry("t3_wp", f"{FATUI}/t3_wp.jpg", wallpaper_paths=["Wallpaper/PC/t3_wp.jpg"])
+        self.touch("Wallpaper/PC/t3_wp.jpg")
+        detail = self.vanished_detail("t3_wp")
+        self.assertIn("wallpaper copy still exists", detail)
+        self.assertIn("Wallpaper/PC/t3_wp.jpg", detail)
+
+    def test_both_wallpaper_copies_left_is_vanished_not_duplicated(self):
+        copies = ["Wallpaper/PC/t3_wp.jpg", "Wallpaper/Telefon/t3_wp.jpg"]
+        self.entry("t3_wp", f"{FATUI}/t3_wp.jpg", wallpaper_paths=copies)
+        for rel in copies:
+            self.touch(rel)
+        detail = self.vanished_detail("t3_wp")
+        for rel in copies:
+            self.assertIn(rel, detail)
+
+    def test_copy_moved_within_the_wallpaper_tree_is_still_a_copy(self):
+        self.entry("t3_wp", f"{FATUI}/t3_wp.jpg", wallpaper_paths=["Wallpaper/PC/t3_wp.jpg"])
+        self.touch("Wallpaper/Telefon/t3_wp.jpg")
+        self.assertIn("Wallpaper/Telefon/t3_wp.jpg", self.vanished_detail("t3_wp"))
+
+    def test_renamed_copy_is_named_but_another_entrys_copy_is_not(self):
+        # "_2" is both a collision suffix and a gallery index.
+        self.entry("t3_wp", f"{FATUI}/t3_wp.jpg", wallpaper_paths=["Wallpaper/PC/t3_wp_2.jpg"])
+        self.entry("t3_wp_2", f"{FATUI}/t3_wp_2.jpg",
+                   wallpaper_paths=["Wallpaper/Telefon/t3_wp_2.jpg"])
+        for rel in (f"{FATUI}/t3_wp_2.jpg", "Wallpaper/PC/t3_wp_2.jpg",
+                    "Wallpaper/Telefon/t3_wp_2.jpg"):
+            self.touch(rel)
+        detail = self.vanished_detail("t3_wp")
+        self.assertIn("Wallpaper/PC/t3_wp_2.jpg", detail)
+        self.assertNotIn("Telefon", detail)
+
+    def test_no_copy_left_either_keeps_the_plain_detail(self):
+        self.entry("t3_wp", f"{FATUI}/t3_wp.jpg", wallpaper_paths=["Wallpaper/PC/t3_wp.jpg"])
+        self.assertEqual(self.vanished_detail("t3_wp"), "no file with this name under ARCHIVE_DIR")
+
+    def test_primary_recorded_in_the_wallpaper_tree_never_moves_onto_its_copy(self):
+        self.entry("t3_wp", "Wallpaper/PC/t3_wp.jpg",
+                   wallpaper_paths=["Wallpaper/Telefon/t3_wp.jpg"])
+        self.touch("Wallpaper/Telefon/t3_wp.jpg")
+        self.assertIn("Wallpaper/Telefon/t3_wp.jpg", self.vanished_detail("t3_wp"))
+
+    def test_primary_moved_into_wallpaper_without_recorded_copies_is_a_move(self):
+        for i, extra in enumerate(({}, {"wallpaper_paths": []})):
+            key = f"t3_m{i}"
+            self.entry(key, f"{FATUI}/{key}.jpg", **extra)
+            self.touch(f"Wallpaper/PC/{key}.jpg")
+        plan = self.plan()
+        self.assertEqual(self.buckets(plan), {"t3_m0": sync.MOVED_OK, "t3_m1": sync.MOVED_OK})
+        self.assertEqual(self.destinations(plan)["t3_m0"], "Wallpaper/PC/t3_m0.jpg")
+
 
 class DestDirIsKnownTest(SyncTestCase):
     def test_roster_folder_is_known(self):

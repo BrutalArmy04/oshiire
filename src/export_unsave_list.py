@@ -23,8 +23,12 @@ Safety model (an id is emitted only if the post is provably captured):
     from Reddit and loses it permanently.
   * backfill log `owned` -- image already in the local archive (no manifest entry
     is created for these, so the log is the ONLY record).
-  * backfill log `dead` with reason removed/no_image/gallery_no_images -- the post
-    is gone; nothing to lose.
+  * backfill log `dead`/`removed`, only when that is the post's LATEST fetch
+    result (`manifest_skip` is not a fetch) -- the post is gone; nothing to lose.
+    no_image/gallery_no_images do not count: the page loaded, so the post may
+    still be live.
+  * The manifest VETOES the log: a post with any entry that is not `archived`
+    (including `rejected`) is never emitted, even if logged owned or removed.
   * NOT emitted: log `failed` and `dead`/`fetch_failed` are transient (the post may
     be live and uncaptured) -- they TAINT their post_id and are subtracted from the
     final list even if the post is otherwise in the manifest (a gallery may have one
@@ -55,7 +59,7 @@ def count_line(total: int) -> str:
 # `dead` reasons that mean the post is genuinely gone (safe to unsave). A `dead`
 # with reason "fetch_failed" is NOT here: a failed HTTP fetch isn't proof of
 # death (could be a transient 429/timeout on a live, uncaptured post).
-SAFE_DEAD_REASONS = {"removed", "no_image", "gallery_no_images"}
+SAFE_DEAD_REASONS = {"removed"}
 
 
 def bare(post_id: str) -> str:
@@ -90,19 +94,27 @@ def collect_manifest_ids(manifest: dict) -> set[str]:
     return archived - held_back
 
 
+def collect_held_back_ids(manifest: dict) -> set[str]:
+    """Bare ids of manifest posts with ANY entry that is not archived. These are
+    a veto: whatever the backfill log says, they are never emitted."""
+    every_id = {bare(entry["post_id"]) for entry in manifest.values()
+                if entry.get("post_id")}
+    return every_id - collect_manifest_ids(manifest)
+
+
 def scan_backfill_log(path: Path) -> tuple[set[str], set[str], set[str], set[str]]:
     """Return (owned, dead_safe, tainted_failed, tainted_fetch_failed) as sets of
     BARE ids. `owned`/`dead_safe` are candidates to add; the two tainted sets are
     posts that must be kept saved (subtracted from the final list)."""
     owned: set[str] = set()
-    dead_safe: set[str] = set()
+    latest_fetch: dict[str, tuple] = {}  # bare id -> (outcome, reason), last line wins
     tainted_failed: set[str] = set()
     tainted_fetch_failed: set[str] = set()
 
     if not path.exists():
         print(f"note: no backfill log at {path} -- using manifest only.",
               file=sys.stderr)
-        return owned, dead_safe, tainted_failed, tainted_fetch_failed
+        return owned, set(), tainted_failed, tainted_fetch_failed
 
     with path.open("r", encoding="utf-8") as f:
         for lineno, raw in enumerate(f, start=1):
@@ -122,16 +134,22 @@ def scan_backfill_log(path: Path) -> tuple[set[str], set[str], set[str], set[str
             outcome = rec.get("outcome")
             reason = rec.get("reason")
 
+            # A manifest_skip line means "not fetched", so it says nothing about
+            # the post. Any other outcome, even one unknown here, is newer
+            # evidence than an earlier `removed`.
+            if outcome != "manifest_skip":
+                latest_fetch[bid] = (outcome, reason)
+
             if outcome == "failed":
                 tainted_failed.add(bid)
             elif outcome == "dead" and reason == "fetch_failed":
                 tainted_fetch_failed.add(bid)
             elif outcome == "owned":
                 owned.add(bid)
-            elif outcome == "dead" and reason in SAFE_DEAD_REASONS:
-                dead_safe.add(bid)
             # new / uncertain / manifest_skip: authorized via the manifest, not here.
 
+    dead_safe = {bid for bid, (outcome, reason) in latest_fetch.items()
+                 if outcome == "dead" and reason in SAFE_DEAD_REASONS}
     return owned, dead_safe, tainted_failed, tainted_fetch_failed
 
 
@@ -141,14 +159,16 @@ def build_whitelist():
 
     owned, dead_safe, tainted_failed, tainted_fetch_failed = scan_backfill_log(LOG_PATH)
     tainted = tainted_failed | tainted_fetch_failed
+    held_back = collect_held_back_ids(manifest)
+    blocked = tainted | held_back
 
-    whitelist = (manifest_ids | owned | dead_safe) - tainted
+    whitelist = (manifest_ids | owned | dead_safe) - blocked
 
     # Non-overlapping attribution so the "from_*" counts sum to the total.
     # Priority: manifest > backfill-owned > backfill-dead.
-    from_manifest = manifest_ids - tainted
-    from_backfill_owned = owned - manifest_ids - tainted
-    from_backfill_dead = dead_safe - manifest_ids - owned - tainted
+    from_manifest = manifest_ids - blocked
+    from_backfill_owned = owned - manifest_ids - blocked
+    from_backfill_dead = dead_safe - manifest_ids - owned - blocked
 
     return {
         "whitelist": whitelist,
@@ -157,6 +177,7 @@ def build_whitelist():
         "from_backfill_dead": from_backfill_dead,
         "tainted_failed": tainted_failed,
         "tainted_fetch_failed": tainted_fetch_failed,
+        "vetoed": (owned | dead_safe) & held_back,
     }
 
 
@@ -188,6 +209,8 @@ def print_summary(r: dict) -> None:
     print(f"  excluded (failed) .......... {len(r['tainted_failed']):>7,}")
     print(f"  excluded (dead/fetch_failed) {len(r['tainted_fetch_failed']):>7,}"
           "   <- kept SAVED on purpose")
+    print(f"  excluded (not all archived)  {len(r['vetoed']):>7,}"
+          "   <- owned/dead in the log, but the manifest says otherwise")
 
     # Attribution must partition the whitelist exactly.
     assert n_manifest + n_owned + n_dead == total, (

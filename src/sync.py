@@ -322,7 +322,8 @@ def known_basenames(manifest: dict) -> set:
     return names
 
 
-def _entry_candidates(rel: str, disk_hits: list, wp_root: str, wp_paths: set) -> list:
+def _entry_candidates(rel: str, disk_hits: list, wp_root: str, wp_paths: set,
+                      has_copies: bool = False) -> list:
     """Narrow a basename's disk hits to the ones that could be THIS entry's
     primary archive file.
 
@@ -332,19 +333,38 @@ def _entry_candidates(rel: str, disk_hits: list, wp_root: str, wp_paths: set) ->
     be reported as DUPLICATED -- a permanent false positive on entries that are
     perfectly in sync.
 
-    Two exclusions, both only when the entry's OWN recorded path is outside the
-    wallpaper tree: a hit recorded as some entry's wallpaper copy, and any hit
-    inside the wallpaper root (which also covers a wallpaper copy the user has
-    since moved within that tree). If excluding would leave nothing, the
-    exclusion is dropped -- reporting a real move beats inventing a VANISHED.
+    Two exclusions: a hit recorded as some entry's wallpaper copy, and any hit
+    inside the wallpaper root (which also covers a copy the user has since
+    moved within that tree). Neither exclusion applies when the entry's OWN
+    recorded path is in the wallpaper tree, unless it has wallpaper_paths and
+    that file is gone. If excluding leaves nothing, an entry with
+    wallpaper_paths gets an empty list (VANISHED: only its copies remain).
+    Without them the exclusion is dropped, because the primary itself was moved
+    into the wallpaper folder.
     """
-    if _under(rel, wp_root):
+    if _under(rel, wp_root) and (rel in disk_hits or not has_copies):
         return list(disk_hits)
     filtered = [
         hit for hit in disk_hits
         if hit not in wp_paths and not _under(hit, wp_root)
     ]
-    return filtered or list(disk_hits)
+    # An entry known to have wallpaper copies explains any leftover wallpaper
+    # hit: it is the copy, and the primary really is missing.
+    if filtered or has_copies:
+        return filtered
+    return list(disk_hits)
+
+
+def _surviving_copies(entry: dict, base: str, disk_by_base: dict, wp_root: str,
+                      wp_paths: set) -> list:
+    """The wallpaper copies of this entry still on disk, including one renamed
+    to avoid a collision. Another entry's recorded copy never counts."""
+    own = {rel for rel in entry.get("wallpaper_paths") or [] if rel}
+    names = {base} | {posix_basename(rel) for rel in own}
+    return sorted(
+        hit for name in names for hit in disk_by_base.get(name, [])
+        if hit in own or (_under(hit, wp_root) and hit not in wp_paths)
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -370,8 +390,9 @@ def build_plan(manifest: dict, layout: dict, archive_dir: Path,
     wp_paths = recorded_wallpaper_paths(manifest)
 
     items = []
-    for key, _entry, rel in archived_entries(manifest):
+    for key, entry, rel in archived_entries(manifest):
         base = posix_basename(rel)
+        has_copies = bool(entry.get("wallpaper_paths"))
 
         siblings = mani_by_base.get(base, [])
         if len(siblings) > 1:
@@ -382,13 +403,17 @@ def build_plan(manifest: dict, layout: dict, archive_dir: Path,
             ))
             continue
 
-        candidates = _entry_candidates(rel, disk_by_base.get(base, []), wp_root, wp_paths)
+        candidates = _entry_candidates(rel, disk_by_base.get(base, []), wp_root, wp_paths,
+                                       has_copies)
 
         if not candidates:
-            items.append(SyncItem(
-                key, VANISHED, base, rel,
-                detail="no file with this name under ARCHIVE_DIR",
-            ))
+            detail = "no file with this name under ARCHIVE_DIR"
+            copies = (_surviving_copies(entry, base, disk_by_base, wp_root, wp_paths)
+                      if has_copies else [])
+            if copies:
+                detail = ("the main image is gone, but a wallpaper copy still exists at: "
+                          + ", ".join(copies))
+            items.append(SyncItem(key, VANISHED, base, rel, detail=detail))
         elif len(candidates) > 1:
             items.append(SyncItem(
                 key, DUPLICATED, base, rel,

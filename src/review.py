@@ -1965,6 +1965,15 @@ def _result_text_html(res):
     return "".join(parts)
 
 
+def _leftovers_note(n):
+    """File images' second result line: staging files that outlived their move."""
+    if not n:
+        return None
+    files = "file" if n == 1 else "files"
+    return (f"{n:,} staging {files} couldn't be deleted after filing. "
+            "The full log is under Details.")
+
+
 def _job_stream(steps, *, run_btn, run_label, back_btn, status_md, log_box,
                 name, cancellable, writes_manifest, job_key,
                 result_group, seal_html, result_text, primary_btn, log_acc,
@@ -2042,6 +2051,10 @@ def _job_stream(steps, *, run_btn, run_label, back_btn, status_md, log_box,
                 unsave = jobs.parse_unsave_count(event[1])
                 if unsave is not None:  # the Free-up-space count, not the log
                     job_counts.update(unsave)
+                    continue
+                leftovers = jobs.parse_leftovers(event[1])
+                if leftovers is not None:  # File images' second line, not the log
+                    job_counts["second_line"] = _leftovers_note(leftovers)
                     continue
                 plan_row = jobs.parse_plan_row(event[1])
                 if plan_row is not None:  # a Preview filing table row, not the log
