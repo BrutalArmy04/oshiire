@@ -1,8 +1,9 @@
 """Slice 2: Gradio review UI. Reads manifest.json fresh on launch, presents
 pending_review entries one at a time in chronological order for human
 approve/edit/reject. Makes no network calls and does no downloading; only
-reads staging images, reads/writes the manifest, and (on Reject) deletes a
-staging file. Reuses manifest.py's load/save -- no reimplementation.
+reads staging images, reads/writes the manifest, and (on Reject) moves a
+staging file between staging and data/rejected/. Reuses manifest.py's
+load/save -- no reimplementation.
 """
 # First, so its clock starts before the heavy imports below (the "imports"
 # phase it measures). Pulls in no gradio -- just time.
@@ -719,17 +720,16 @@ current_index = 0
 # shows them after everything not seen yet.
 skipped = []
 # The steps Undo can take back, kept in data/undo.json.
-undo_history = undolog.UndoHistory()  # None, or a dict describing the most recent Skip/Reject/Accept
+undo_history = undolog.UndoHistory()
 _panel_serial = 0  # a new number for every confirm panel opened; part of page_token
 pending_accept = None  # None, or the parsed values awaiting a map_prompt choice
 
 # Set by _reload_after_job when a job rewrote the manifest; _review_open consumes
 # it so navigating to Review repaints once rather than on every visit.
 _review_stale = False
-# Set when the user visits Resolve, which keeps its OWN copies of the manifest/
-# layout/shortname/aliases and may write any of them. Disk is the single source
-# of truth, so the next time any manifest-or-config-writing page is opened,
-# _ensure_fresh re-reads review's copies first -- see _nav_to.
+# Set when the user visits Resolve. Resolve shares Review's objects and has no
+# copies of its own, but Review's queue must be rebuilt after visiting it --
+# see _ensure_fresh and _nav_to.
 _external_dirty = False
 # Shared between the Backfill run generator and its Stop button (the only
 # cancellable job). Cleared at the start of each backfill run.
@@ -966,6 +966,8 @@ def _refresh_if_changed():
     if resolve.refresh_if_changed():
         wallpaper_rules = load_wallpaper_rules(layout)
         _rebuild_queue(first=shown)
+        return True
+    return False
 
 
 def _snapshot(entry):
@@ -1474,12 +1476,10 @@ def _nav_to(key):
     Columns and manage_tabs are module-level globals created in the gr.Blocks()
     block far below, and this only runs after that block has executed.
 
-    Disk is the single source of truth. Resolve keeps its own copies of the
-    manifest/layout/shortname/aliases, so after visiting it review's copies must
-    be re-read before anything on review's side can save over Resolve's writes:
-    opening Resolve marks review dirty, and opening any page that can itself
-    write the manifest or config re-reads first. Home and History neither write
-    nor need a reload, so they do neither."""
+    Resolve shares Review's objects and has no copies of its own, but Review's
+    queue must be rebuilt after visiting it: opening Resolve marks review dirty,
+    and opening a page that uses that state refreshes first. Home and History
+    neither write nor need a reload, so they do neither."""
     global _external_dirty
     if key == "resolve":
         _external_dirty = True
@@ -2219,6 +2219,7 @@ def _job_stream(steps, *, run_btn, run_label, back_btn, status_md, log_box,
         yield first
 
         lines = []
+        progress_open = False
         ok, summary = True, ""
         failure = {}  # which steps finished before the failing one (run_steps' "failed")
         job_counts = {}  # from a structured OSHIIRE_SUMMARY line, if one came
@@ -2229,6 +2230,15 @@ def _job_stream(steps, *, run_btn, run_label, back_btn, status_md, log_box,
             kind = event[0]
             if kind == "step":
                 lines.append(f"── {event[1]} ──")
+                progress_open = False
+            elif kind == "progress":
+                text = jobs.relabel_for_app(event[1])
+                final = bool(event[2]) if len(event) > 2 else False
+                if progress_open and lines:
+                    lines[-1] = text
+                else:
+                    lines.append(text)
+                progress_open = not final
             elif kind == "line":
                 parsed = jobs.parse_summary(event[1])
                 if parsed is not None:  # data for the result panel, not the log
@@ -2249,6 +2259,7 @@ def _job_stream(steps, *, run_btn, run_label, back_btn, status_md, log_box,
                 # Relabel command-line-only hints for the app log (display only;
                 # the line is already redacted, data/oshiire.log is untouched).
                 lines.append(jobs.relabel_for_app(event[1]))
+                progress_open = False
             elif kind == "failed":
                 failure = {"finished": event[1], "failed_step": event[2],
                            "step_reason": event[3]}
@@ -2684,9 +2695,8 @@ def _reject(status=""):
     local_path = Path(entry["local_path"])
     kept = undolog.rejected_path(key, local_path)
 
-    # Hash BEFORE deleting: this is the last moment the file exists, and
-    # without a stored hash a rejected entry can never take part in duplicate
-    # detection again (its file is gone for good).
+    # Hash BEFORE moving: the file is deleted after 7 days, and a rejected entry
+    # without a hash can't take part in duplicate detection.
     ensure_image_meta(entry, hash_size)
 
     had_file = local_path.exists()
@@ -2761,8 +2771,9 @@ def _character_alias_candidate(franchise_list, character_list, crossover=False,
       owned by franchise #2 becomes the candidate and gets written into
       franchise #1's alias table -- a permanently wrong mapping that then
       misroutes every future image using that name. Multi-franchise entries do
-      reach this function (they fail `eligible` in on_accept and fall through
-      the not-eligible branch), so this is a live path, not a theoretical one.
+      reach this function (`_map_choices` returns nothing for these names, so
+      the next question is this one), so this is a live path, not a theoretical
+      one.
     * NESTED style with a non-empty roster. For flat/shortname the name never
       reaches the path, and an alias has to point AT something.
 
@@ -2994,8 +3005,9 @@ def _save_answers(pending):
             raise OSError("the shortname save didn't persist to disk")
         _refresh_shortname_entries()
     if pending["alias_answer"]:
-        # Deep copy of layout.json taken BEFORE a character alias was learned,
-        # or None when none was. Undo restores it wholesale, same as resolve.py.
+        # Snapshot taken BEFORE the write so undolog.layout_edit records only the
+        # change; Undo reverses just that change together with the accept (the
+        # whole layout is not restored).
         before = copy.deepcopy(layout)
         pending["alias_answer"]()
         edit = undolog.layout_edit(before, layout)
@@ -3271,9 +3283,9 @@ def _commit_pending_accept(alias_answer=None):
 def on_character_alias_save(selected_character):
     """Learn variant -> canonical for this franchise, then finish the accept.
 
-    Explicit confirm only: nothing is written until this button. The snapshot is
-    taken BEFORE the write and handed to _finalize_accept, so one Undo reverts
-    both the alias and the accept -- they were one user action.
+    Explicit confirm only: nothing is written until this button. Only the
+    recorded change is undone, together with the accept -- they were one user
+    action; the whole layout is not restored.
     """
     pending = pending_accept
     if pending is None or pending.get("stage") != "character":
@@ -3309,9 +3321,9 @@ def on_character_alias_skip():
 def _persistent_alias_answer(writer):
     """Shared body of the two persistent answers to the alias prompt.
 
-    Both follow on_character_alias_save's undo discipline exactly: the layout is
-    deep-copied BEFORE the write and handed to _finalize_accept, so one Undo
-    reverts the layout write and the accept together -- they were one click.
+    Both follow on_character_alias_save's undo discipline exactly: only the
+    recorded change is undone, together with the accept -- they were one click;
+    the whole layout is not restored.
     """
     pending = pending_accept
     if pending is None or pending.get("stage") != "character":
@@ -3792,6 +3804,7 @@ sync_db_path = DEFAULT_DB
 # built before the user's last round of file moves would rewrite archive_path
 # to a location that is no longer true. Cleared again after every Apply.
 sync_plan = None
+_sync_plan_state = None
 
 
 def _sync_counts_md(plan):
@@ -3897,8 +3910,10 @@ def _sync_tab_open():
     when the archive is unreachable the same problem sentence the Home banner
     shows is surfaced here and Scan is disabled (Apply is already disabled with
     the plan cleared)."""
-    global sync_plan
-    sync_plan = None
+    global sync_plan, _sync_plan_state
+    with ui_lock:
+        sync_plan = None
+        _sync_plan_state = None
     kind, sentence = archive_dir_problem()
     if kind:
         return {
@@ -3923,19 +3938,41 @@ def _sync_tab_open():
 
 def on_sync_scan(scope_text):
     """Dry-run the reconcile over the whole archive (or one scope prefix)."""
-    global sync_plan
+    global sync_plan, _sync_plan_state
     if archive_dir is None:
-        sync_plan = None
+        with ui_lock:
+            sync_plan = None
+            _sync_plan_state = None
         return _sync_render(
             status="⚠️ `ARCHIVE_DIR` is not set in `.env`, so there is no "
                    "archive to scan.",
         )
 
-    scope = (scope_text or "").strip().strip("/") or None
-    sync_plan = sync.build_plan(manifest, layout, archive_dir, scope=scope)
+    # Hold ui_lock only long enough to refresh and copy the manifest/layout
+    # plus record their state; scanning the archive can take minutes and must
+    # not block Review or Resolve.
+    with ui_lock:
+        try:
+            _refresh_if_changed()
+        except (OSError, ValueError, SystemExit) as exc:
+            sync_plan = None
+            _sync_plan_state = None
+            return _sync_render(
+                status=f"⚠️ A file couldn't be read, so nothing was scanned: {exc}",
+            )
+        manifest_copy = copy.deepcopy(manifest)
+        layout_copy = copy.deepcopy(layout)
+        scan_state = resolve._rows_state()
 
-    repairable = len(sync_plan.by_bucket(sync.MOVED_OK))
-    attention = sum(len(sync_plan.by_bucket(bucket)) for bucket in sync.ATTENTION_BUCKETS)
+    scope = (scope_text or "").strip().strip("/") or None
+    plan = sync.build_plan(manifest_copy, layout_copy, archive_dir, scope=scope)
+
+    with ui_lock:
+        sync_plan = plan
+        _sync_plan_state = scan_state
+
+    repairable = len(plan.by_bucket(sync.MOVED_OK))
+    attention = sum(len(plan.by_bucket(bucket)) for bucket in sync.ATTENTION_BUCKETS)
     if repairable:
         status = (f"✅ Scan complete — nothing was written. **{repairable}** "
                   f"move(s) can be repaired; press **Apply reconcile** to record them.")
@@ -3945,25 +3982,64 @@ def on_sync_scan(scope_text):
     if attention:
         status += f" **{attention}** item(s) need your decision (listed below)."
     return _sync_render(
-        report=_sync_report_md(sync_plan), status=status, enable_apply=bool(repairable),
+        report=_sync_report_md(plan), status=status, enable_apply=bool(repairable),
     )
 
 
+@_locked
 def on_sync_apply():
     """Rewrite archive_path for the MOVED_OK bucket, and nothing else."""
-    global sync_plan
+    global sync_plan, _sync_plan_state
+    busy = jobs.page_refusal()
+    if busy:
+        return _sync_render(
+            report=_sync_report_md(sync_plan) if sync_plan is not None else "",
+            status=f"⚠️ {busy}",
+            enable_apply=(sync_plan is not None
+                          and bool(sync_plan.by_bucket(sync.MOVED_OK))),
+        )
+
     if sync_plan is None:
         return _sync_render(
             status="⚠️ Run **Scan** first — Apply only ever acts on the "
                    "plan a scan produced.",
         )
 
+    try:
+        changed = _refresh_if_changed()
+    except (OSError, ValueError, SystemExit) as exc:
+        return _sync_render(
+            report=_sync_report_md(sync_plan),
+            status=f"⚠️ A file couldn't be read, so nothing was changed: {exc}",
+            enable_apply=bool(sync_plan.by_bucket(sync.MOVED_OK)),
+        )
+    if changed or (_sync_plan_state is not None
+                   and resolve._rows_state() != _sync_plan_state):
+        sync_plan = None
+        _sync_plan_state = None
+        return _sync_render(
+            status="⚠️ Files changed since the scan, so nothing was changed. "
+                   "Run **Scan** again.",
+            enable_apply=False,
+        )
+
     plan = sync_plan
     moved_ok = plan.by_bucket(sync.MOVED_OK)
-    result = sync.apply_plan(plan, manifest, sync_db_path)
+    before = copy.deepcopy(manifest)
+    try:
+        result = sync.apply_plan(plan, manifest, sync_db_path)
+    except OSError as exc:
+        manifest.clear()
+        manifest.update(before)
+        return _sync_render(
+            report=_sync_report_md(plan),
+            status=f"⚠️ The manifest couldn't be saved ({exc}), so nothing was changed.",
+            enable_apply=bool(moved_ok),
+        )
     # The plan described the archive as it was BEFORE this write, so it is spent
     # either way -- re-scanning is the only way to get a true one.
     sync_plan = None
+    _sync_plan_state = None
 
     if not result.moved:
         return _sync_render(status="Nothing to apply — the plan had no repairable moves.")

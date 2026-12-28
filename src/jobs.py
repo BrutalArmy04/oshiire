@@ -12,6 +12,7 @@ redacted lines. (data/oshiire.log, the app's own log, keeps the child's verbatim
 stderr and is a separate file.)
 """
 import contextlib
+import io
 import json
 import os
 import re
@@ -270,6 +271,7 @@ class _JobLog:
 
     def __init__(self, path):
         self._fh = None
+        self._progress = None
         try:
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -287,20 +289,32 @@ class _JobLog:
         except (OSError, ValueError):
             self._fh = None
 
+    def flush_progress(self):
+        if self._progress is not None:
+            self._write(self._progress)
+            self._progress = None
+
+    def progress(self, text):
+        self._progress = text
+
     def begin(self, steps):
         self._write(f"=== start {_stamp()}  steps: " + " | ".join(s.label for s in steps))
 
     def step(self, label):
+        self.flush_progress()
         self._write(f"--- {label}: start {_stamp()}")
 
     def line(self, text):
+        self.flush_progress()
         if not text.startswith("OSHIIRE_PLAN"):  # table rows: bulky and in the UI already
             self._write(text)
 
     def exit(self, label, rc):
+        self.flush_progress()
         self._write(f"--- {label}: exit {rc} at {_stamp()}")
 
     def end(self, outcome):
+        self.flush_progress()
         self._write(f"=== end {_stamp()}  {outcome}")
         if self._fh is not None:
             try:
@@ -348,15 +362,45 @@ _SENTINEL = object()
 
 
 def _pump(proc, q):
-    """Reader thread: push child lines (newline-stripped) into the queue, then a
-    sentinel so the main loop knows the stream ended. Owns closing the pipe (it
-    is the only thing reading it), so no other thread races it closed."""
+    """Reader thread: push child output chunks as (kind, text) tuples into the
+    queue, then a sentinel so the main loop knows the stream ended.
+
+    Wraps the binary pipe with TextIOWrapper(newline="") so standalone '\\r' is
+    kept separate from '\\n' and '\\r\\n'. A chunk ending in standalone '\\r'
+    (or following one) is a progress update that overwrites the current line
+    rather than adding a new one; normal '\\n' / '\\r\\n' lines stay
+    ("line", text). Owns closing the pipe (it is the only thing reading it), so
+    no other thread races it closed.
+    """
+    after_cr = False
+    stream = io.TextIOWrapper(proc.stdout, encoding="utf-8", errors="replace", newline="")
     try:
-        for line in proc.stdout:
-            q.put(line.rstrip("\n"))
+        for raw in stream:
+            if raw.endswith("\r") and not raw.endswith("\r\n"):
+                text = raw[:-1]
+                if text:
+                    q.put(("progress", text))
+                after_cr = True
+                continue
+
+            if raw.endswith("\r\n"):
+                text = raw[:-2]
+            elif raw.endswith("\n"):
+                text = raw[:-1]
+            else:
+                text = raw
+
+            if after_cr:
+                after_cr = False
+                if text:
+                    q.put(("progress_end", text))
+                else:
+                    q.put(("progress_flush", ""))
+            else:
+                q.put(("line", text))
     finally:
         try:
-            proc.stdout.close()
+            stream.close()
         except Exception:
             pass
         q.put(_SENTINEL)
@@ -386,12 +430,12 @@ def _failure_reason(last_line, rc):
 
 
 def run_steps(steps, cancel, cancellable):
-    """Run the steps, yielding ("line", text) / ("step", label) /
-    ("done", ok, summary). When a step that must not fail does, a
-    ("failed", finished_labels, failed_label, reason) event comes first, so the
-    result panel can say which steps had finished (see `_failure_reason`). Never
-    touches the lock; the caller owns it (and so
-    keeps it held until after any post-job manifest reload).
+    """Run the steps, yielding ("line", text) / ("progress", text, final) /
+    ("step", label) / ("done", ok, summary). When a step that must not fail
+    does, a ("failed", finished_labels, failed_label, reason) event comes first,
+    so the result panel can say which steps had finished (see `_failure_reason`).
+    Never touches the lock; the caller owns it (and so keeps it held until after
+    any post-job manifest reload).
 
     `cancel` is a threading.Event. When `cancellable`, setting it terminates the
     current child and ends with ("done", False, "Cancelled"); when not, the
@@ -432,9 +476,6 @@ def run_steps(steps, cancel, cancellable):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 env=_child_env(),
                 creationflags=(subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0),
             )
@@ -444,6 +485,7 @@ def run_steps(steps, cancel, cancellable):
 
             cancelled = False
             last_line = ""
+            last_progress = None
             while True:
                 # Checked between polls (not only on an idle timeout) so a chatty
                 # child is still cancelled promptly, right after its latest line.
@@ -452,16 +494,46 @@ def run_steps(steps, cancel, cancellable):
                     cancelled = True
                     break
                 try:
-                    line = q.get(timeout=0.5)
+                    item = q.get(timeout=0.5)
                 except Empty:
                     continue
-                if line is _SENTINEL:
+                if item is _SENTINEL:
                     break
-                safe_line = redact(line, secrets)
-                if safe_line.strip() and not safe_line.startswith("OSHIIRE_"):
-                    last_line = safe_line
-                log.line(safe_line)
-                yield ("line", safe_line)
+                kind, text = item
+                if kind == "progress":
+                    safe_line = redact(text.rstrip(" "), secrets)
+                    if safe_line.strip() and not safe_line.startswith("OSHIIRE_"):
+                        last_line = safe_line
+                    last_progress = safe_line
+                    log.progress(safe_line)
+                    yield ("progress", safe_line, False)
+                elif kind == "progress_end":
+                    safe_line = redact(text.rstrip(" "), secrets)
+                    if safe_line.startswith("OSHIIRE_"):
+                        log.flush_progress()
+                        last_progress = None
+                        log.line(safe_line)
+                        yield ("line", safe_line)
+                    else:
+                        if safe_line.strip():
+                            last_line = safe_line
+                        log.progress(safe_line)
+                        log.flush_progress()
+                        last_progress = None
+                        yield ("progress", safe_line, True)
+                elif kind == "progress_flush":
+                    log.flush_progress()
+                    if last_progress is not None:
+                        flushed = last_progress
+                        last_progress = None
+                        yield ("progress", flushed, True)
+                else:
+                    last_progress = None
+                    safe_line = redact(text, secrets)
+                    if safe_line.strip() and not safe_line.startswith("OSHIIRE_"):
+                        last_line = safe_line
+                    log.line(safe_line)
+                    yield ("line", safe_line)
 
             reader.join(timeout=1)
             reader = None  # pump closed the pipe in its finally

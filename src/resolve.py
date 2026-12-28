@@ -205,14 +205,8 @@ def reload_state():
     """Re-read everything Resolve derives from disk, IN PLACE, then recompute the
     flagged queue and reset the cursor.
 
-    Resolve keeps its OWN module-level copies of the manifest, layout, shortname
-    entries and series aliases (separate from review.py's). Disk is the single
-    source of truth: a snapshot of those copies taken before another page wrote
-    them would, on this page's Undo, silently revert that other page's write. So
-    the host re-reads here every time Resolve is opened, dropping any
-    half-finished state. manifest/layout are refreshed in place (clear/update)
-    because handler closures hold those references; the rest rebind exactly where
-    the existing code already rebinds them."""
+    Resolve owns these objects and review.py uses the same ones. They are
+    re-read in place each time Resolve opens, dropping any half-finished state."""
     global current_index, last_action, pending_alias
     load_shared()
     last_action = None
@@ -797,12 +791,9 @@ def on_route_group():
     """Files this image under <Franchise>/Others_Group/, for a character not
     worth a dedicated subfolder.
 
-    Creates the group folder if it's missing. Without that this action was a
-    silent dead end: plan_moves flags a non-existent destination as
-    missing_directory, and _recompute filters missing_directory out of this
-    queue -- so the entry would vanish from here while archive.py quietly
-    refused to move it, forever. Creating on an explicit click is the same
-    rule the create-subfolder button already follows."""
+    Creates the group folder if it's missing, otherwise the image would come
+    back as missing_directory. Creating on an explicit click is the same rule
+    the create-subfolder button already follows."""
     row = _current_row()
     if row is None:
         return _render_current()

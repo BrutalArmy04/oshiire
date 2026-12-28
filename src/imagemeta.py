@@ -14,9 +14,9 @@ Why the duplicate corpus is split in two:
     join directly and the index is reused rather than recomputed.
   * `pending_review` / `approved` entries still live in staging/ and are
     hashed here, cached onto the entry.
-  * `rejected` entries have no file at all (Reject deletes it), so they can
-    only be compared if they were hashed BEFORE deletion -- which review.py
-    now does. Entries rejected before that are permanently uncomparable.
+  * `rejected` entries lose their file after 7 days, so they are compared by
+    the hash review.py stores when rejecting. Entries rejected before that are
+    permanently uncomparable.
 
 Hashing/distance primitives come from hash_index.py; this module never
 reimplements them. Strictly read-only over ARCHIVE_DIR.

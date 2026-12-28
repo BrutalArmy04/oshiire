@@ -24,6 +24,8 @@ All notable changes to Oshiire are listed here. The format follows
 - Resolve: picking or saving a shortname for a series marked "no folder yet" now clears the flag. Before, the image came straight back.
 - Resolve: while it asks whether to remember an alternate name, the other buttons are off, so the answer can't apply to a different image.
 - The "Check my whole saved list" box no longer stays on screen when the Ingest button is gone, and can't be changed during a run.
+- Sync's "Apply reconcile" now refuses while a job is running, re-reads files that changed since the scan (discarding the stale scan and asking you to scan again), and restores the in-memory manifest if saving fails.
+- Progress counters from duplicate-index builds and image hashing now update in place in the job log instead of filling it (and only the last counter of each progress run is saved to `data/jobs.log`), so earlier output and warnings are never pushed out.
 
 ### Changed
 - Reject moves the image to `data/rejected/` instead of deleting it. Images rejected more than 7 days ago are deleted when Oshiire starts.

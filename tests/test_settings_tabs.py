@@ -635,6 +635,156 @@ class SyncTabTest(SettingsTabsTestCase):
         self.assertEqual(set(self.scan()), registered)
         self.assertEqual(set(self.review.on_sync_apply()), registered)
 
+    # -- safety: job refusal, ui_lock, stale scan detection, failed save ----
+
+    def test_apply_refuses_while_a_job_is_running(self):
+        self.seed()
+        self.scan()
+        before_disk = self.manifest_path.read_bytes()
+        for where, value in (("running", "Ingest"), ("run_lock_busy", "Backfill is already running.")):
+            with self.subTest(where=where), patch.object(self.review.jobs, where, return_value=value):
+                result = self.review.on_sync_apply()
+                self.assertIn("nothing was changed", self.status(result).lower())
+                self.assertEqual(self.manifest_path.read_bytes(), before_disk)
+                self.assertEqual(self.review.manifest["t3_move"]["archive_path"],
+                                 f"{FOLDER}/Sera/t3_move.jpg")
+                self.assertIsNotNone(self.review.sync_plan)
+
+    def test_apply_holds_ui_lock(self):
+        import threading
+        self.seed()
+        self.scan()
+        started = threading.Event()
+        finished = threading.Event()
+
+        def worker():
+            started.set()
+            self.review.on_sync_apply()
+            finished.set()
+
+        with self.review.ui_lock:
+            t = threading.Thread(target=worker)
+            t.start()
+            self.assertTrue(started.wait(2))
+            self.assertFalse(finished.wait(0.15), "Apply must wait for ui_lock")
+        t.join(timeout=5)
+        self.assertTrue(finished.is_set())
+
+    def test_apply_discards_scan_when_a_job_saved_a_new_entry_before_apply(self):
+        self.seed()
+        self.scan()
+        # Simulate a job writing a brand-new entry directly to manifest.json on disk.
+        on_disk = load_manifest(self.manifest_path)
+        on_disk["t3_from_job"] = {
+            "post_id": "t3_from_job",
+            "title": "Fresh from Ingest",
+            "subreddit": "TestSub",
+            "status": "pending_review",
+            "fetched_at": "2026-12-28T12:00:00+00:00",
+        }
+        self.manifest_path.write_text(json.dumps(on_disk, indent=2), encoding="utf-8")
+
+        result = self.review.on_sync_apply()
+
+        self.assertIn("Scan", self.status(result))
+        self.assertIn("changed", self.status(result).lower())
+        self.assertIsNone(self.review.sync_plan)
+        self.assertFalse(self.apply_enabled(result))
+        # The job's new entry was loaded and never overwritten; t3_move stayed put.
+        self.assertIn("t3_from_job", self.review.manifest)
+        after_disk = load_manifest(self.manifest_path)
+        self.assertIn("t3_from_job", after_disk)
+        self.assertEqual(after_disk["t3_move"]["archive_path"], f"{FOLDER}/Sera/t3_move.jpg")
+
+    def test_apply_restores_in_memory_manifest_when_save_fails(self):
+        self.seed()
+        self.scan()
+        before_disk = self.manifest_path.read_bytes()
+
+        with patch.object(sync, "save_manifest", side_effect=OSError("disk full")):
+            result = self.review.on_sync_apply()
+
+        self.assertIn("couldn't be saved", self.status(result))
+        self.assertIn("disk full", self.status(result))
+        self.assertIs(self.review.manifest, self.review.resolve.manifest)
+        self.assertEqual(self.review.manifest["t3_move"]["archive_path"],
+                         f"{FOLDER}/Sera/t3_move.jpg")
+        self.assertEqual(self.manifest_path.read_bytes(), before_disk)
+
+    def test_review_action_still_works_during_a_scan(self):
+        import threading
+        self.seed()
+        self.review.manifest["t3_wait"] = {
+            "post_id": "t3_wait",
+            "title": "Waiting image",
+            "subreddit": "TestSub",
+            "status": "pending_review",
+            "fetched_at": "2026-12-28T00:00:00+00:00",
+            "local_path": "staging/t3_wait.png",
+        }
+        self.save()
+        self.review._rebuild_queue()
+        self.assertEqual(self.review.queue[self.review.current_index], "t3_wait")
+
+        in_scan = threading.Event()
+        release_scan = threading.Event()
+        real_build = sync.build_plan
+
+        def slow_build(*args, **kwargs):
+            in_scan.set()
+            release_scan.wait(5)
+            return real_build(*args, **kwargs)
+
+        scan_err = []
+
+        def run_scan():
+            try:
+                self.scan()
+            except BaseException as exc:  # pragma: no cover
+                scan_err.append(exc)
+
+        with patch.object(sync, "build_plan", side_effect=slow_build):
+            t = threading.Thread(target=run_scan)
+            t.start()
+            self.assertTrue(in_scan.wait(2))
+            try:
+                # Review's on_skip takes ui_lock; it must succeed while scan runs.
+                self.review.on_skip(self.review.page_token())
+                self.assertIn("t3_wait", self.review.skipped)
+            finally:
+                release_scan.set()
+                t.join(timeout=5)
+        self.assertEqual(scan_err, [])
+
+    def test_change_during_scan_makes_apply_ask_for_a_new_scan(self):
+        self.seed()
+        real_build = sync.build_plan
+
+        def build_while_file_changes(*args, **kwargs):
+            plan = real_build(*args, **kwargs)
+            # Another page or job writes manifest.json while the scan is running.
+            self.review.manifest["t3_mid_scan"] = {
+                "post_id": "t3_mid_scan",
+                "title": "Saved mid-scan",
+                "subreddit": "TestSub",
+                "status": "approved",
+                "fetched_at": "2026-12-28T01:00:00+00:00",
+            }
+            self.save()
+            return plan
+
+        with patch.object(sync, "build_plan", side_effect=build_while_file_changes):
+            self.scan()
+
+        result = self.review.on_sync_apply()
+
+        self.assertIn("Scan", self.status(result))
+        self.assertIsNone(self.review.sync_plan)
+        self.assertFalse(self.apply_enabled(result))
+        after_disk = load_manifest(self.manifest_path)
+        self.assertIn("t3_mid_scan", after_disk)
+        self.assertEqual(after_disk["t3_move"]["archive_path"], f"{FOLDER}/Sera/t3_move.jpg")
+
 
 # --------------------------------------------------------------------------- #
 # Tab A (cont.) -- Series folders: promote a known series into its own folder,

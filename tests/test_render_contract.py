@@ -326,7 +326,7 @@ class RenderContractTest(unittest.TestCase):
     def test_every_handler_returns_a_complete_repaint(self):
         """The user-facing checklist as assertions: each button's handler must
         still return a full, correctly-keyed repaint. Runs against the sandbox
-        manifest -- Reject really does delete its staging file here."""
+        manifest -- Reject moves its staging file here, it doesn't delete it."""
         review = self.review
         outputs = review.outputs
         handlers = [
@@ -1493,6 +1493,55 @@ class RenderContractTest(unittest.TestCase):
             else:
                 self.assertNotIn("staging", text)
             self.assertNotIn("OSHIIRE_LEFTOVERS", last[review.archive_apply_log_box])
+
+    def test_progress_lines_replace_in_place_and_never_evict_earlier_output(self):
+        """Over 2,000 '\\r' progress updates after an Applied: line and a warning
+        must replace in place in the app log rather than pushing earlier lines
+        past the 2,000-line cap."""
+        review = self.review
+        script = self._job_script("ph_progress.py", r"""
+            import sys
+            print("Applied: moved 5")
+            print("warning: one file could not be removed")
+            for i in range(1, 2101):
+                print(f"\r  {i} of 2100 ({100.0 * i / 2100:5.1f}%)   ", end="", flush=True)
+            print(f"\r  2100 of 2100 (100.0%)   ", flush=True)
+            print("Done. 2,100 indexed.")
+        """)
+        with self._stub_reload():
+            last = list(self._ingest_stream(
+                [review.jobs.Step("Refresh", [script], "stop")],
+                writes_manifest=False,
+            ))[-1]
+        log = last[review.ingest_log_box]
+        self.assertIn("Applied: moved 5", log)
+        self.assertIn("warning: one file could not be removed", log)
+        self.assertIn("  2100 of 2100 (100.0%)", log)
+        self.assertIn("Done. 2,100 indexed.", log)
+        self.assertNotIn("  1 of 2100", log)
+        self.assertNotIn("  1500 of 2100", log)
+        self.assertEqual(log.count("2100 of 2100"), 1)
+
+    def test_mid_progress_warning_is_preserved_in_app_log(self):
+        """A warning printed mid-progress (preceded by '\\n', as hash_index does)
+        must never be overwritten by the progress counters that follow it."""
+        review = self.review
+        script = self._job_script("ph_progress_warn.py", r"""
+            import sys
+            print("\r  25 of 100", end="", flush=True)
+            print("\n  ! skipped (unreadable): bad.jpg", file=sys.stderr, flush=True)
+            print("\r  50 of 100", end="", flush=True)
+            print("\r  100 of 100", flush=True)
+        """)
+        with self._stub_reload():
+            last = list(self._ingest_stream(
+                [review.jobs.Step("Index", [script], "stop")],
+                writes_manifest=False,
+            ))[-1]
+        log = last[review.ingest_log_box]
+        self.assertIn("  ! skipped (unreadable): bad.jpg", log)
+        self.assertIn("  100 of 100", log)
+        self.assertNotIn("  50 of 100", log)
 
 
 if __name__ == "__main__":

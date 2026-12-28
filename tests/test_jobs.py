@@ -438,7 +438,127 @@ class JobsLogTest(unittest.TestCase):
             self.run_steps([Step("New", [ok], "stop")])
         self.assertIn("old run", (self.log_path.parent / "jobs.prev.log").read_text(encoding="utf-8"))
         self.assertNotIn("old run", self.text())
-        self.assertIn("steps: New", self.text())
+        self.assertEqual(self.text().count("steps: New"), 1)
+
+    def test_over_2000_progress_lines_keep_only_the_last_and_preserve_earlier_lines(self):
+        """More than 2,000 '\\r' progress lines after an Applied: line and a warning
+        must emit progress events without dropping Applied:/warning, and data/jobs.log
+        must keep only the last progress line of the run."""
+        script = _script(self.tmp, "many_progress.py", r"""
+            import sys
+            print("Applied: moved 12 files")
+            print("warning: 1 staging file left behind")
+            for i in range(1, 2101):
+                print(f"\r  {i} of 2100 ({100.0 * i / 2100:5.1f}%)   ", end="", flush=True)
+            print(f"\r  2100 of 2100 (100.0%)   ", flush=True)
+            print("Summary: all done")
+        """)
+        events = self.run_steps([Step("Index", [script], "stop")])
+        lines = _lines(events)
+        progress = [e for e in events if e[0] == "progress"]
+        self.assertIn("Applied: moved 12 files", lines)
+        self.assertIn("warning: 1 staging file left behind", lines)
+        self.assertIn("Summary: all done", lines)
+        self.assertGreater(len(progress), 2000)
+        self.assertEqual(progress[-1], ("progress", "  2100 of 2100 (100.0%)", True))
+
+        text = self.text()
+        self.assertIn("Applied: moved 12 files", text)
+        self.assertIn("warning: 1 staging file left behind", text)
+        self.assertIn("  2100 of 2100 (100.0%)", text)
+        self.assertIn("Summary: all done", text)
+        self.assertNotIn("  1 of 2100", text)
+        self.assertNotIn("  1000 of 2100", text)
+        self.assertNotIn("  2099 of 2100", text)
+        self.assertEqual(text.count("2100 of 2100"), 1)
+
+    def test_windows_crlf_lines_stay_normal_lines(self):
+        script = _script(self.tmp, "crlf.py", r"""
+            import sys
+            sys.stdout.buffer.write(b"first line\r\nsecond line\r\n\r\nthird line\r\n")
+            sys.stdout.buffer.flush()
+        """)
+        events = self.run_steps([Step("CRLF", [script], "stop")])
+        self.assertEqual(_lines(events), ["first line", "second line", "", "third line"])
+        self.assertEqual([e for e in events if e[0] == "progress"], [])
+        text = self.text()
+        for expected in ("first line", "second line", "third line"):
+            self.assertIn(expected, text)
+
+    def test_progress_followed_by_crlf_lf_and_warning_and_no_trailing_newline(self):
+        # 1. \r progress followed by \r\n (final line / imagemeta summary)
+        s_crlf = _script(self.tmp, "p_crlf.py", r"""
+            import sys
+            sys.stdout.buffer.write(b"\r  10 of 20 (50%)\r  20 of 20 (100%)\r  hashed 20 image(s) in 1s.      \r\n")
+            sys.stdout.buffer.flush()
+        """)
+        events = self.run_steps([Step("Meta", [s_crlf], "stop")])
+        progress = [e for e in events if e[0] == "progress"]
+        self.assertEqual(progress[-1], ("progress", "  hashed 20 image(s) in 1s.", True))
+        text = self.text()
+        self.assertIn("  hashed 20 image(s) in 1s.", text)
+        self.assertNotIn("10 of 20", text)
+        self.assertNotIn("20 of 20", text)
+
+        # 2. \r progress followed by \n and a warning, then more progress
+        s_warn = _script(self.tmp, "p_warn.py", r"""
+            import sys
+            sys.stdout.buffer.write(
+                b"\r  10 of 100\r  25 of 100\n  ! skipped (unreadable): bad.jpg\n"
+                b"\r  50 of 100\r  100 of 100\n"
+            )
+            sys.stdout.buffer.flush()
+        """)
+        self.log_path.unlink(missing_ok=True)
+        events = self.run_steps([Step("Warn", [s_warn], "stop")])
+        self.assertIn("  ! skipped (unreadable): bad.jpg", _lines(events))
+        text = self.text()
+        self.assertIn("  25 of 100", text)
+        self.assertIn("  ! skipped (unreadable): bad.jpg", text)
+        self.assertIn("  100 of 100", text)
+        self.assertNotIn("  10 of 100", text)
+        self.assertNotIn("  50 of 100", text)
+
+        # 3. Output ending without a newline (both text after \r and trailing \r)
+        s_no_nl = _script(self.tmp, "p_nonl.py", r"""
+            import sys
+            sys.stdout.buffer.write(b"\r  1 of 3\r  2 of 3\r  3 of 3")
+            sys.stdout.buffer.flush()
+        """)
+        self.log_path.unlink(missing_ok=True)
+        events = self.run_steps([Step("NoNL", [s_no_nl], "stop")])
+        self.assertEqual([e for e in events if e[0] == "progress"][-1],
+                         ("progress", "  3 of 3", True))
+        text = self.text()
+        self.assertIn("  3 of 3", text)
+        self.assertNotIn("  1 of 3", text)
+        self.assertNotIn("  2 of 3", text)
+
+        s_trail_cr = _script(self.tmp, "p_cr_eof.py", r"""
+            import sys
+            sys.stdout.buffer.write(b"  1 of 2\r  2 of 2\r")
+            sys.stdout.buffer.flush()
+        """)
+        self.log_path.unlink(missing_ok=True)
+        events = self.run_steps([Step("TrailCR", [s_trail_cr], "stop")])
+        self.assertEqual([e for e in events if e[0] == "progress"][-1],
+                         ("progress", "  2 of 2", False))
+        text = self.text()
+        self.assertIn("  2 of 2", text)
+        self.assertNotIn("  1 of 2", text)
+
+    def test_a_secret_in_a_progress_line_is_redacted(self):
+        script = _script(self.tmp, "p_secret.py", f"""
+            import sys
+            sys.stdout.write("\\r  checking {self.SESSION}\\r  done {self.TOKEN}\\n")
+            sys.stdout.flush()
+        """)
+        events = self.run_steps([Step("Secret", [script], "stop")])
+        text = self.text()
+        for secret in (self.SESSION, self.TOKEN):
+            self.assertNotIn(secret, text)
+            self.assertNotIn(secret, repr(events))
+        self.assertIn("[redacted]", text)
 
     def test_the_log_is_gitignored(self):
         repo = Path(__file__).resolve().parent.parent
