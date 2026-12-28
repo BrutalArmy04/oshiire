@@ -282,7 +282,12 @@ is fine, and is the intended way to use it. (The menu's Backfill is this same
    `REDDIT_SESSION_COOKIE`, which is what gets a real page rather than
    old.reddit's login wall.
 3. **Classify.** Single image, gallery (each image handled independently), or
-   dead.
+   dead. A text post counts too if its own body has `preview.redd.it` or
+   `i.redd.it` image links, with or without a caption: one is handled as a single
+   image, several as a gallery in body order. Comments are never read.
+
+   A gallery that can't be read in full is logged `dead` / `gallery_parse_error`
+   and none of its images are imported.
 4. **Download and hash**, then route by distance into owned / uncertain / new.
 
 ### Three-way routing
@@ -350,6 +355,25 @@ an id recovered on an earlier run is not re-fetched. It deliberately has *no*
 consecutive-failure breaker, because its work list is made of things that already
 failed once, so deterministic failures cluster at the head and a streak test
 would abort every run in the same first few rows.
+
+### Fetching specific posts again
+
+```
+python src/backfill.py --ids exa1flat t3_exb2nest
+```
+
+Fetches just these posts, with or without the `t3_` prefix, whatever the log says
+about them. Use it for posts logged `no_image`, `gallery_no_images` or
+`gallery_parse_error`: `--retry-failed` counts those as settled and leaves them
+alone. For example, versions up to 1.1.1 couldn't read collapsed galleries or
+images in text posts, and logged them under the first two reasons.
+
+- The permalinks come from `saved_posts.csv`. Ids that aren't in it are named and
+  skipped, and so are posts already in the manifest.
+- It never moves the cursor, and it ignores `--limit`.
+- The delay, the backoff, the login-wall stop and the checkpoints are the same as
+  in the sweep. If it stops early, it prints the command for the posts that are
+  left. Like `--retry-failed`, it has no consecutive-failure breaker.
 
 ### The tombstone gate
 
@@ -432,8 +456,9 @@ An id is emitted only if:
   fetch gets any other result. `manifest_skip` lines are not fetches and are
   ignored here.
 
-`no_image` and `gallery_no_images` do **not** count. The page loaded, so the
-post may still be live; the sweep just found nothing in it to import.
+`no_image`, `gallery_no_images` and `gallery_parse_error` do **not** count. The
+page loaded, so the post may still be live; the sweep just found nothing in it to
+import, or couldn't read all of it.
 
 An id is **withheld**, whatever the rules above say, if either:
 

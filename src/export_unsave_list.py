@@ -25,8 +25,8 @@ Safety model (an id is emitted only if the post is provably captured):
     is created for these, so the log is the ONLY record).
   * backfill log `dead`/`removed`, only when that is the post's LATEST fetch
     result (`manifest_skip` is not a fetch) -- the post is gone; nothing to lose.
-    no_image/gallery_no_images do not count: the page loaded, so the post may
-    still be live.
+    no_image/gallery_no_images/gallery_parse_error do not count: the page loaded,
+    so the post may still be live.
   * The manifest VETOES the log: a post with any entry that is not `archived`
     (including `rejected`) is never emitted, even if logged owned or removed.
   * NOT emitted: log `failed` and `dead`/`fetch_failed` are transient (the post may

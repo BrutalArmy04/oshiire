@@ -42,6 +42,7 @@ Invariants:
 
 Usage:
     python src/backfill.py [--limit 500] [--offset N] [--sleep 2.0] [--db data/archive_index.db]
+    python src/backfill.py --ids ID [ID ...]
 
 Run with the interpreter that has `imagehash` installed (the one that built the
 index) -- typically the global `python`, not the project venvs.
@@ -64,13 +65,14 @@ import requests
 from dotenv import load_dotenv
 
 # Mandated reuse -- hashing + nearest-neighbour, atomic manifest I/O, and the
-# Slice 1 metadata tagger. We also borrow ingest.py's download/UA/gallery-tile
-# primitives so this sweep is polite in exactly the same way as normal ingest.
+# Slice 1 metadata tagger. We also borrow ingest.py's download primitives so
+# this sweep is polite in exactly the same way as normal ingest.
 import fsutil
 import redditclient
 import runlock
 from hash_index import DEFAULT_DB, query_image, read_hash_bits, _configure_pillow
 from manifest import load_manifest, save_manifest
+from postpage import GalleryParseError, body_images, gallery_images, image_url as media_url
 from tag import tag_entry
 from tombstones import check_image, load_signatures
 from useragent import (
@@ -80,7 +82,6 @@ from useragent import (
     is_login_wall,
 )
 from ingest import (
-    GALLERY_TILE_RE,
     IMAGE_EXTENSIONS,
     STAGING_DIR,
     download_image,
@@ -270,7 +271,8 @@ def extract_images(html: str, csv_id: str, permalink: str) -> tuple[str, list[st
       "single"  -- image_urls == [one direct image url]
       "gallery" -- image_urls == [url_1, url_2, ...] in gallery order (ALL tiles)
       "dead"    -- nothing importable; image_urls == [], reason explains why
-                   ("removed", "no_image", or "gallery_no_images").
+                   ("removed", "no_image", "gallery_no_images" or
+                   "gallery_parse_error").
     """
     tag = _thing_tag(html, csv_id)
     if not tag:
@@ -285,15 +287,23 @@ def extract_images(html: str, csv_id: str, permalink: str) -> tuple[str, list[st
     if is_gallery:
         # Same extraction ingest.fetch_gallery_images performs, run on the HTML
         # we already hold (avoids a second GET). De-dup while preserving order.
-        seen: dict[str, str] = {}
-        for media_id, ext in GALLERY_TILE_RE.findall(html):
-            seen.setdefault(media_id, ext.lower())
-        if not seen:
+        try:
+            images = gallery_images(html, csv_id)
+        except GalleryParseError:
+            return "dead", [], "gallery_parse_error"
+        if not images:
             return "dead", [], "gallery_no_images"
-        return "gallery", [f"https://i.redd.it/{mid}{ext}" for mid, ext in seen.items()], None
+        return "gallery", [media_url(mid, ext) for mid, ext in images], None
 
-    # Single post: data-url is the linked target. Dead/self/text posts point it
-    # back at the permalink (or omit it) -> no importable image.
+    if re.search(r'data-domain="self\.', tag):
+        urls = [media_url(mid, ext) for mid, ext in body_images(html, csv_id)]
+        if not urls:
+            return "dead", [], "no_image"
+        return ("single" if len(urls) == 1 else "gallery"), urls, None
+
+    # Single post: data-url is the linked target. Dead posts point it back at
+    # the permalink (or omit it) -> no importable image. Text posts were handled
+    # above.
     if not data_url or data_url.rstrip("/") == permalink.rstrip("/"):
         return "dead", [], "no_image"
     if _looks_like_image_url(data_url):
@@ -604,8 +614,8 @@ def load_retry_ids() -> list[str]:
 
     "Resolved" = the id also appears with a real fetch result: owned/new/
     uncertain/tombstone, a terminal `dead` reason (removed/no_image/
-    gallery_no_images/forbidden), a download/hash `failed` (the FETCH reached the
-    post), or a manifest_skip. Excluding those makes repeated --retry-failed runs
+    gallery_no_images/gallery_parse_error/forbidden), a download/hash `failed`
+    (the FETCH reached the post), or a manifest_skip. Excluding those makes repeated --retry-failed runs
     idempotent -- an id recovered on a prior run is never re-fetched.
 
     A pre-existing `fetch_failed` line whose fetch_error is a terminal status
@@ -666,17 +676,6 @@ def run_retry_failed(args) -> None:
     manifest = load_manifest()
     known_post_ids = {e.get("post_id") for e in manifest.values()}
 
-    state = load_state()
-    with sqlite3.connect(db_path) as conn:
-        state.setdefault("hash_bits", read_hash_bits(conn))
-    hash_size = int(round(state["hash_bits"] ** 0.5))
-
-    tomb_bits, signatures = load_signatures()
-    if signatures and tomb_bits != state["hash_bits"]:
-        print(f"warning: tombstones.json hash_bits ({tomb_bits}) != index hash_bits "
-              f"({state['hash_bits']}); tombstone matching disabled.", file=sys.stderr)
-        signatures = []
-
     # Preserve CSV order; drop ids no longer in the CSV or already in the manifest.
     work = [(cid, permalink_by_id[cid]) for cid in retry_ids
             if cid in permalink_by_id and ("t3_" + cid) not in known_post_ids]
@@ -685,6 +684,77 @@ def run_retry_failed(args) -> None:
     print(f"Retry-failed: {len(retry_ids):,} unresolved fetch_failed id(s); "
           f"{len(work):,} still fetchable, processing {len(limited):,} this run "
           f"(limit {args.limit}).\n")
+
+    refetched, still_failed, forbidden, fail_causes = _process_by_id(
+        args, limited, manifest,
+        lambda left: "python src/backfill.py --retry-failed")
+
+    remaining = len(work) - (refetched + still_failed + forbidden)
+    print(f"\nRetry-failed: {refetched:,} re-fetched OK, {forbidden:,} retired as "
+          f"{FORBIDDEN_LABEL}, {still_failed:,} still fetch_failed this run; "
+          f"~{max(0, remaining):,} unresolved id(s) remain.")
+    if fail_causes:
+        print("\n  Still failing, by cause:")
+        for cause, count in sorted(fail_causes.items(), key=lambda kv: -kv[1]):
+            print(f"    {cause:<24} {count:>6,}")
+        print("    (an HTTP 4xx here is a permanently gone post, not throttling. 403 is\n"
+              "     retired automatically; the rest keep re-queueing on every run.)")
+    if remaining > 0:
+        print("  Re-run `python src/backfill.py --retry-failed` to continue.")
+
+
+def run_ids(args) -> None:
+    """Fetch the named posts again, whatever the log says about them. For posts
+    settled under a reason --retry-failed leaves alone. Never moves `next_row`."""
+    if not args.db.exists():
+        print(f"No index at {args.db}. Run `python src/hash_index.py build` first.", file=sys.stderr)
+        sys.exit(1)
+    _configure_pillow()
+
+    BACKFILL_DIR.mkdir(parents=True, exist_ok=True)
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    STAGING_DIR.mkdir(parents=True, exist_ok=True)
+
+    ids = list(dict.fromkeys(i.strip().lower().removeprefix("t3_") for i in args.ids))
+    permalink_by_id = dict(load_rows())
+    manifest = load_manifest()
+    known_post_ids = {e.get("post_id") for e in manifest.values()}
+
+    in_manifest = [i for i in ids if "t3_" + i in known_post_ids]
+    unknown = [i for i in ids if i not in permalink_by_id and i not in in_manifest]
+    work = [(i, permalink_by_id[i]) for i in ids
+            if i in permalink_by_id and i not in in_manifest]
+    if in_manifest:
+        print(f"Already in the manifest, skipped: {' '.join(in_manifest)}")
+    if unknown:
+        print(f"Not in {CSV_PATH}, skipped: {' '.join(unknown)}", file=sys.stderr)
+    if not work:
+        print("Nothing to fetch.")
+        return
+
+    print(f"By id: fetching {len(work):,} post(s).\n")
+    fetched, failed, forbidden, _ = _process_by_id(
+        args, work, manifest,
+        lambda left: "python src/backfill.py --ids " + " ".join(i for i, _ in left))
+    print(f"\nBy id: {fetched:,} fetched, {forbidden:,} {FORBIDDEN_LABEL}, "
+          f"{failed:,} {FETCH_FAILED_LABEL}, "
+          f"{len(work) - fetched - failed - forbidden:,} not reached.")
+
+
+def _process_by_id(args, work, manifest, rerun) -> tuple[int, int, int, dict[str, int]]:
+    """Fetch and route `work` ([(bare id, permalink)]), checkpointing as it goes.
+    `rerun(left)` gives the command that continues after an early stop. Returns
+    (fetched, fetch_failed, forbidden, fail_causes)."""
+    state = load_state()
+    with sqlite3.connect(args.db) as conn:
+        state.setdefault("hash_bits", read_hash_bits(conn))
+    hash_size = int(round(state["hash_bits"] ** 0.5))
+
+    tomb_bits, signatures = load_signatures()
+    if signatures and tomb_bits != state["hash_bits"]:
+        print(f"warning: tombstones.json hash_bits ({tomb_bits}) != index hash_bits "
+              f"({state['hash_bits']}); tombstone matching disabled.", file=sys.stderr)
+        signatures = []
 
     batch = {k: 0 for k in OUTCOME_KEYS + ["processed"]}
 
@@ -700,12 +770,11 @@ def run_retry_failed(args) -> None:
     refetched = still_failed = forbidden = 0
     fail_causes: dict[str, int] = {}
     stopped_early = False
-    for n, (csv_id, permalink) in enumerate(limited):
+    for n, (csv_id, permalink) in enumerate(work):
         fullname = "t3_" + csv_id
         batch["processed"] += 1
-        known_post_ids.add(fullname)
         try:
-            outcome = process_row(csv_id, fullname, permalink, manifest, db_path,
+            outcome = process_row(csv_id, fullname, permalink, manifest, args.db,
                                   args.sleep, batch, signatures, hash_size,
                                   fail_causes=fail_causes)
         except RateLimited:
@@ -713,7 +782,7 @@ def run_retry_failed(args) -> None:
             _cleanup_tmp()
             print(f"\n! Reddit is rate-limiting (HTTP 429 persisted through backoff).\n"
                   f"  Stopped after {n} row(s); the rest stay queued. Wait for the\n"
-                  f"  throttle to clear, then re-run `python src/backfill.py --retry-failed`.",
+                  f"  throttle to clear, then re-run `{rerun(work[n:])}`.",
                   file=sys.stderr)
             stopped_early = True
             break
@@ -722,7 +791,7 @@ def run_retry_failed(args) -> None:
             _cleanup_tmp()
             print(f"\n! Reddit returned its login wall instead of the post.\n"
                   f"  Set or refresh REDDIT_SESSION_COOKIE in .env (see examples/.env.example),\n"
-                  f"  then re-run `python src/backfill.py --retry-failed`.\n"
+                  f"  then re-run `{rerun(work[n:])}`.\n"
                   f"  Stopped after {n} row(s); the rest stay queued.",
                   file=sys.stderr)
             stopped_early = True
@@ -730,10 +799,9 @@ def run_retry_failed(args) -> None:
         print(f"  [{n}] {fullname} {outcome}")
 
         # NO consecutive-failure breaker here -- see FETCH_FAIL_ABORT_THRESHOLD.
-        # This work list is made of ids that already failed once, minus the ones
-        # that since succeeded, so deterministic per-post failures pile up at the
-        # head and a streak test would abort every run in the same first few rows
-        # and never reach the untried tail. A persistent 429 (RateLimited, above)
+        # This work list is either ids that already failed once (--retry-failed)
+        # or ids named by hand (--ids), so per-post failures can cluster and a
+        # streak test could abort before reaching the rest. A persistent 429 (RateLimited, above)
         # is the only real throttle signal in this mode; everything else is a
         # per-post failure to skip over.
         if outcome.startswith(FETCH_FAILED_LABEL):
@@ -750,19 +818,7 @@ def run_retry_failed(args) -> None:
     if not stopped_early:
         checkpoint()
         _cleanup_tmp()
-
-    remaining = len(work) - (refetched + still_failed + forbidden)
-    print(f"\nRetry-failed: {refetched:,} re-fetched OK, {forbidden:,} retired as "
-          f"{FORBIDDEN_LABEL}, {still_failed:,} still fetch_failed this run; "
-          f"~{max(0, remaining):,} unresolved id(s) remain.")
-    if fail_causes:
-        print("\n  Still failing, by cause:")
-        for cause, count in sorted(fail_causes.items(), key=lambda kv: -kv[1]):
-            print(f"    {cause:<24} {count:>6,}")
-        print("    (an HTTP 4xx here is a permanently gone post, not throttling. 403 is\n"
-              "     retired automatically; the rest keep re-queueing on every run.)")
-    if remaining > 0:
-        print("  Re-run `python src/backfill.py --retry-failed` to continue.")
+    return refetched, still_failed, forbidden, fail_causes
 
 
 def process_row(csv_id, fullname, permalink, manifest, db_path, sleep, batch,
@@ -890,8 +946,16 @@ def main() -> None:
                         help="Re-process rows the log recorded dead/fetch_failed "
                              "(likely rate-limit false negatives), independent of "
                              "the resume cursor. Honors --limit.")
+    parser.add_argument("--ids", nargs="+", metavar="ID",
+                        help="Fetch only these posts again (with or without t3_), "
+                             "whatever the log says. Independent of the resume "
+                             "cursor; ignores --limit.")
     args = parser.parse_args()
-    if args.retry_failed:
+    if args.ids and (args.retry_failed or args.offset is not None):
+        parser.error("--ids can't be combined with --retry-failed or --offset")
+    if args.ids:
+        run_ids(args)
+    elif args.retry_failed:
         run_retry_failed(args)
     else:
         run(args)

@@ -64,15 +64,15 @@ class ExportTestCase(unittest.TestCase):
 
 class DeadPostTest(ExportTestCase):
     def test_only_removed_is_safe(self):
-        for reason in ("removed", "no_image", "gallery_no_images", "forbidden",
-                       "fetch_failed", None):
+        for reason in ("removed", "no_image", "gallery_no_images", "gallery_parse_error",
+                       "forbidden", "fetch_failed", None):
             self.log(f"x{reason}", dead(reason))
         self.assertEqual(self.ids(), {"xremoved"})
 
     def test_any_later_fetch_result_cancels_removed(self):
         later = ["new", "uncertain", "tombstone", "failed", "some_future_outcome",
-                 dead("no_image"), dead("gallery_no_images"), dead("forbidden"),
-                 dead("fetch_failed")]
+                 dead("no_image"), dead("gallery_no_images"), dead("gallery_parse_error"),
+                 dead("forbidden"), dead("fetch_failed")]
         for i, rec in enumerate(later):
             self.log(f"p{i}", dead("removed"), rec)
         self.assertEqual(self.ids(), set())

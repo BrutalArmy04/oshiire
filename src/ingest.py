@@ -33,6 +33,7 @@ import redditclient
 import runlock
 import savedlisting
 from manifest import load_manifest, save_manifest
+from postpage import GalleryParseError, gallery_images, image_url as media_url
 from tag import run_tagging
 from useragent import (
     RedditAuthWall,
@@ -43,21 +44,6 @@ from useragent import (
 
 STAGING_DIR = Path("staging")
 IMAGE_EXTENSIONS = savedlisting.IMAGE_EXTENSIONS
-
-# Scopes to a gallery-tile div (class order-agnostic via lookaheads, bounded
-# to one tag), captures its data-media-id, then requires the SAME id to
-# reappear in a nested <img src="https://preview.redd.it/<id>..."> within a
-# bounded span -- a tile only counts if both halves agree, so markup drift
-# makes this under-detect rather than mis-detect. See fetch_gallery_images.
-GALLERY_TILE_RE = re.compile(
-    r'<div\s+'
-    r'(?=[^>]*\bclass="[^"]*\bgallery-tile\b[^"]*")'
-    r'(?=[^>]*\bclass="[^"]*\bgallery-navigation\b[^"]*")'
-    r'[^>]*?\bdata-media-id="([A-Za-z0-9]+)"[^>]*>'
-    r'.{0,600}?'
-    r'<img\b[^>]*\bsrc="https://preview\.redd\.it/\1(\.[A-Za-z0-9]+)(?:\?|")',
-    re.DOTALL,
-)
 
 # "gallery_post"/"gallery_fetch_failed"/"gallery_parse_error" are retried on
 # every ingest run (see retry_skipped_galleries); "gallery_no_images" is a
@@ -80,12 +66,6 @@ def download_image(url, dest_path):
             f.write(chunk)
 
 
-class GalleryParseError(Exception):
-    """Raised when the permalink fetched fine but gallery-tile markup looks
-    present-but-broken -- distinct from a confirmed-empty (non-gallery) page,
-    so the caller can keep this retryable instead of settling on it forever."""
-
-
 def _force_old_reddit_host(permalink):
     """Rewrite a permalink onto old.reddit.com, whatever host it arrived on.
 
@@ -98,6 +78,12 @@ def _force_old_reddit_host(permalink):
         return permalink
     netloc = "old.reddit.com" + (f":{parts.port}" if parts.port else "")
     return urlunsplit(parts._replace(netloc=netloc))
+
+
+def _bare_id(permalink):
+    """The base-36 post id in a permalink, or "" if it has none."""
+    match = re.search(r"/(?:comments|gallery)/([A-Za-z0-9]+)", permalink)
+    return match.group(1) if match else ""
 
 
 def fetch_gallery_images(permalink):
@@ -115,9 +101,9 @@ def fetch_gallery_images(permalink):
 
     Raises:
         redditclient.RedditFetchError -- network/timeout/non-2xx.
-        GalleryParseError -- fetch succeeded and "gallery-tile" markup is
-            present in the page, but no tile matched the structured regex --
-            likely markup drift, not a genuine non-gallery page.
+        GalleryParseError -- gallery markup is present but could not be read
+            in full: no tile matched, or a collapsed gallery failed its checks
+            (see postpage.gallery_images).
         RedditAuthWall -- fetch returned 200 but the body is the login page.
     """
     resp = redditclient.get(
@@ -130,17 +116,7 @@ def fetch_gallery_images(permalink):
         raise RedditAuthWall(
             f"permalink fetch returned Reddit's login page: {permalink}"
         )
-    html = resp.text
-
-    seen = {}
-    for match in GALLERY_TILE_RE.finditer(html):
-        media_id, ext = match.group(1), match.group(2).lower()
-        seen.setdefault(media_id, ext)
-
-    if not seen and "gallery-tile" in html:
-        raise GalleryParseError("gallery-tile markup present but no tile matched")
-
-    return list(seen.items())
+    return gallery_images(resp.text, _bare_id(permalink))
 
 
 def _build_gallery_entries(post_id, title, subreddit, permalink, fetched_at, images):
@@ -152,7 +128,7 @@ def _build_gallery_entries(post_id, title, subreddit, permalink, fetched_at, ima
     entries = {}
     for index, (media_id, ext) in enumerate(images, start=1):
         key = f"{post_id}_{index}"
-        image_url = f"https://i.redd.it/{media_id}{ext}"
+        image_url = media_url(media_id, ext)
         local_path = STAGING_DIR / f"{post_id}_{index}{ext}"
         base = {
             "post_id": post_id,

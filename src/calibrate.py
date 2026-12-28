@@ -56,6 +56,7 @@ from hash_index import (
 # distinct product token below is the part worth keeping: it makes a measurement
 # run attributable separately from ordinary ingest traffic.
 import redditclient
+from postpage import GalleryParseError, gallery_images, image_url
 from useragent import (
     RedditAuthWall,
     build_headers,
@@ -70,20 +71,6 @@ DEFAULT_OUT = Path("calibration")
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 
 USER_AGENT_PRODUCT = "oshiire-calibrate"
-
-
-# Same structured gallery-tile matcher ingest.py uses: requires the tile's
-# data-media-id to reappear in a nested preview.redd.it <img src>, so markup
-# drift under-detects rather than mis-detects. See ingest.fetch_gallery_images.
-GALLERY_TILE_RE = re.compile(
-    r'<div\s+'
-    r'(?=[^>]*\bclass="[^"]*\bgallery-tile\b[^"]*")'
-    r'(?=[^>]*\bclass="[^"]*\bgallery-navigation\b[^"]*")'
-    r'[^>]*?\bdata-media-id="([A-Za-z0-9]+)"[^>]*>'
-    r'.{0,600}?'
-    r'<img\b[^>]*\bsrc="https://preview\.redd\.it/\1(\.[A-Za-z0-9]+)(?:\?|")',
-    re.DOTALL,
-)
 
 USER_AGENT = build_user_agent(USER_AGENT_PRODUCT)
 HTTP_TIMEOUT = 15
@@ -179,10 +166,12 @@ def extract_image_url(html: str, post_id: str, permalink: str) -> tuple[Optional
         "gallery-tile" in html
     )
     if is_gallery:
-        tiles = GALLERY_TILE_RE.findall(html)
-        if tiles:
-            media_id, ext = tiles[0][0], tiles[0][1].lower()
-            return f"https://i.redd.it/{media_id}{ext}", True
+        try:
+            images = gallery_images(html, post_id)
+        except GalleryParseError:
+            images = []
+        if images:
+            return image_url(*images[0]), True
         return None, True  # gallery we couldn't parse -> treated as failed
 
     # Single post: data-url is the linked target. Dead/self posts point the

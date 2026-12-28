@@ -11,10 +11,14 @@ All notable changes to Oshiire are listed here. The format follows
 - A page of your saved list that holds only comments no longer ends Ingest early.
 - Ingest and Backfill no longer mistake a post for Reddit's login page because its title contains "login" or its comments quote the login message.
 - When Ingest reaches its page limit, it no longer tells you to run it again, which couldn't go further back. It points to Backfill instead.
+- Galleries that Reddit sends collapsed are now read. Before, Ingest reported a gallery parse error for them on every run, and Backfill recorded them as having no images. Ingest picks up the ones it skipped on its next run.
+- Backfill now finds images placed or linked in the body of a text post, with or without a caption.
+- Backfill records a gallery it can't read in full as `gallery_parse_error`, imports none of it, and never treats it as safe to unsave.
 
 ### Added
 - "Check my whole saved list" on the Ingest page (`python src/ingest.py --full`) goes through the whole list instead of stopping at posts you already have. If an interruption before this version may have left gaps, run it once.
 - Whenever Ingest goes through the whole list, it also tries failed downloads again. Failed gallery images recorded before this version can't be retried and are named in the log.
+- `python src/backfill.py --ids ID [ID ...]` fetches specific posts again. Use it for posts an earlier Backfill logged as `no_image` or `gallery_no_images`; `--retry-failed` doesn't cover those.
 
 ## [1.1.1] - 2026-12-28
 
