@@ -4,6 +4,18 @@ All notable changes to Oshiire are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- If Ingest is interrupted partway (an error, a closed window, a crash), the next run now goes through your whole saved list. Before, it stopped at the first page it already had, and the saves further back were missed.
+- A page of your saved list that holds only comments no longer ends Ingest early.
+- Ingest and Backfill no longer mistake a post for Reddit's login page because its title contains "login" or its comments quote the login message.
+- When Ingest reaches its page limit, it no longer tells you to run it again, which couldn't go further back. It points to Backfill instead.
+
+### Added
+- "Check my whole saved list" on the Ingest page (`python src/ingest.py --full`) goes through the whole list instead of stopping at posts you already have. If an interruption before this version may have left gaps, run it once.
+- Whenever Ingest goes through the whole list, it also tries failed downloads again. Failed gallery images recorded before this version can't be retried and are named in the log.
+
 ## [1.1.1] - 2026-12-28
 
 **Action required:** The unsave list could include posts Oshiire had not saved. If you use Free up saved space, make a new list before you unsave anything else: open Manage → Free up saved space and press "Make the list". Then press Clear in the Oshiire panel on Reddit, so the old list is gone, and load the new `data/unsave_list.json`.

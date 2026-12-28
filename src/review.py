@@ -1734,9 +1734,9 @@ def _reset_job_common(run_label):
 
 
 def _reset_ingest():
-    # + hide the nothing-new "Free up space" button from a previous run.
+    # + hide the nothing-new "Free up space" button and untick the full-list box.
     return _reset_job_common("Fetch new saves") + (
-        gr.update(elem_classes=["page-hidden"]),)
+        gr.update(elem_classes=["page-hidden"]), gr.update(value=False))
 
 
 def _reset_archive_dryrun():
@@ -2146,9 +2146,9 @@ def _ingest_result_extra(outcome, res):
         elem_classes=[] if nothing_new else ["page-hidden"])}
 
 
-def on_ingest_run():
+def on_ingest_run(full=False):
     yield from _job_stream(
-        jobs.ingest_steps(),
+        jobs.ingest_steps(full=bool(full)),
         run_btn=ingest_run_btn, run_label="Fetch new saves",
         back_btn=ingest_back_btn, status_md=ingest_status_md, log_box=ingest_log_box,
         name="Ingest", cancellable=False, writes_manifest=True, job_key="ingest",
@@ -2156,6 +2156,7 @@ def on_ingest_run():
         result_text=ingest_result_text, primary_btn=ingest_primary_btn,
         log_acc=ingest_log_acc,
         extra_running={ingest_freeup_btn: gr.update(elem_classes=["page-hidden"])},
+        extra_done=lambda ok: {ingest_full_chk: gr.update(value=False)},
         extra_result=_ingest_result_extra,
     )
 
@@ -4905,6 +4906,8 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
         ingest_back_btn = gr.Button("← Menu", size="sm", scale=0, variant="secondary")
         gr.Markdown("## Ingest")
     ingest_intro_md = gr.Markdown("Fetch new saves from your Reddit saved list. AI tagging runs afterwards.")
+    ingest_full_chk = gr.Checkbox(
+        value=False, label="Check my whole saved list (takes a few minutes)")
     ingest_run_btn = gr.Button("Fetch new saves", variant="primary")
     ingest_status_md = gr.Markdown()
     with gr.Column(elem_classes=["result-frame", "page-hidden"]) as ingest_result_group:
@@ -5695,7 +5698,7 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
   # log accordion closed and empty).
   _ingest_reset_outputs = [ingest_run_btn, ingest_result_group, ingest_log_acc,
                            ingest_log_box, ingest_status_md, ingest_primary_btn,
-                           ingest_seal, ingest_freeup_btn]
+                           ingest_seal, ingest_freeup_btn, ingest_full_chk]
   _unsave_reset_outputs = [unsave_run_btn, unsave_result_group, unsave_log_acc,
                            unsave_log_box, unsave_status_md, unsave_primary_btn,
                            unsave_seal, unsave_openfolder_status,
@@ -5742,10 +5745,10 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
 
   # Job pages: each run button streams its pipeline (now filling a result panel),
   # then re-checks availability. The result-panel outputs are added to each.
-  ingest_run_btn.click(fn=on_ingest_run, outputs=[
+  ingest_run_btn.click(fn=on_ingest_run, inputs=[ingest_full_chk], outputs=[
       ingest_run_btn, ingest_back_btn, ingest_status_md, ingest_log_box,
       ingest_result_group, ingest_seal, ingest_result_text, ingest_primary_btn,
-      ingest_log_acc, ingest_freeup_btn,
+      ingest_log_acc, ingest_freeup_btn, ingest_full_chk,
   ]).then(fn=_menu_availability, outputs=menu_avail_outputs)
   # The Ingest "nothing new" button and the Manage entry both open the Free up
   # saved space page (resetting its result panel), same as a menu door.

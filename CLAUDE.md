@@ -31,7 +31,9 @@ Human-in-the-loop: nothing reaches the final archive without explicit approval.
   and `data-timestamp` is the post's creation time, not the save time). Follow
   the `.next-button a` href — only ever to old.reddit.com, because the cookie
   rides on every request. Stop at the first page with NO unknown `post_id`, at
-  the last page (no next button), or at 45 pages. Sleep 3s between pages, save
+  the last page (no next button), or at 45 pages, except on a full walk
+  (`--full`, or when `data/walk_unfinished.json` exists), which goes on to the
+  last page or the 45-page limit. Sleep 3s between pages, save
   the manifest after each page, back off 30/60/120/240s on a 429 or network
   error and then stop with exit 1. `data-score` drifts and `data-num-crossposts`
   is a count, neither a flag: don't read them.
@@ -56,8 +58,9 @@ Human-in-the-loop: nothing reaches the final archive without explicit approval.
 - The listing is READ-ONLY. The app cannot unsave, vote, or write anything back
   to Reddit. "Unsave after archiving" is explicitly OUT OF SCOPE.
 - Reddit shows only the newest ~1,000 saves, and ingest walks only until it
-  meets posts it already has. Design for incremental polling ("catch new
-  saves"), not a one-shot full-history dump.
+  meets posts it already has, except on a full walk (`--full`, or when
+  `data/walk_unfinished.json` exists), which goes on to the last page. Design
+  for incremental polling ("catch new saves"), not a one-shot full-history dump.
 ## Tech stack
 - Python 3.14. This is what the project is developed and run on — `Oshiire.bat`
   invokes a `.venv-win` built with it (pythonw for the app, the sibling

@@ -608,6 +608,11 @@ class AvailabilityTest(unittest.TestCase):
         self.assertEqual(labels.count("Ingest"), 2)
         self.assertFalse(any("RSS" in label for label in labels))
 
+    def test_only_a_full_ingest_passes_the_full_flag(self):
+        self.assertNotIn("--full", jobs.ingest_steps()[0].argv)
+        self.assertEqual(jobs.ingest_steps(full=True)[0].argv,
+                         jobs.ingest_steps()[0].argv + ["--full"])
+
     # -- backfill, each reason branch in order -------------------------------
     def test_backfill_missing_csv(self):
         self._write_env(REDDIT_SESSION_COOKIE=self.COOKIE_SECRET)

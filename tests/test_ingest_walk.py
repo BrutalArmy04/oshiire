@@ -13,6 +13,7 @@ credentials set in a patched os.environ.
 import contextlib
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -74,10 +75,12 @@ class WalkBase(unittest.TestCase):
             queue.append((page_rows, nxt))
         return mock.patch.object(sl, "fetch_page", side_effect=queue)
 
-    def walk(self, manifest, **counts):
+    def walk(self, manifest, full=False, **counts):
         base = {"downloaded": 0, "skipped": 0, "failed": 0, "pages": 0}
         base.update(counts)
-        ingest.walk_saved(manifest, USER, base)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ingest.walk_saved(manifest, USER, base, full=full)
+        self.printed = out.getvalue()
         return base
 
 
@@ -277,7 +280,7 @@ class BackoffTest(WalkBase):
 
 
 class MainTest(WalkBase):
-    def run_main(self, fetch_side_effect=None, env=None):
+    def run_main(self, fetch_side_effect=None, env=None, args=()):
         err, out = io.StringIO(), io.StringIO()
         env_patch = mock.patch.dict(os.environ, env or {})
         with env_patch, mock.patch.object(ingest, "load_dotenv"), \
@@ -285,8 +288,8 @@ class MainTest(WalkBase):
                 mock.patch.object(ingest, "run_tagging", return_value=[]), \
                 mock.patch.object(ingest, "retry_skipped_galleries",
                                   return_value={"retried": 0, "expanded": 0}), \
-                mock.patch.object(sys, "argv", ["ingest.py"]), \
-                mock.patch.object(sl, "fetch_page", side_effect=fetch_side_effect), \
+                mock.patch.object(sys, "argv", ["ingest.py", *args]), \
+                mock.patch.object(sl, "fetch_page", side_effect=fetch_side_effect) as self.fetch, \
                 contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
             try:
                 ingest.main()
@@ -343,6 +346,292 @@ class MainTest(WalkBase):
         code, _, _ = self.run_main([(rows("t3_a"), None)],
                                    env={"REDDIT_SAVED_FEED_URL": ""})
         self.assertEqual(code, 0)
+
+    def test_full_that_fails_with_nothing_new_makes_the_next_run_full(self):
+        known = {p: {"post_id": p, "status": "approved"} for p in ("t3_a", "t3_b", "t3_c", "t3_d")}
+        manifest_mod.save_manifest(known)
+        nxt = "https://old.reddit.com/n"
+        code, _, _ = self.run_main([(rows("t3_a"), nxt), (rows("t3_b"), nxt),
+                                    sl.SavedAuthError("403")], args=["--full"])
+        self.assertEqual((code, self.fetch.call_count), (1, 3))
+        self.assertTrue(ingest.WALK_MARKER.exists())
+
+        code, out, _ = self.run_main([(rows("t3_a"), nxt), (rows("t3_b"), nxt),
+                                      (rows("t3_c"), nxt), (rows("t3_d"), None)])
+        self.assertEqual((code, self.fetch.call_count), (0, 4))
+        self.assertIn("didn't finish", out)
+        self.assertFalse(ingest.WALK_MARKER.exists())
+
+    def test_full_cannot_be_combined_with_a_triage_mode(self):
+        for extra in (["--list-skipped"], ["--retry-skipped"], ["--reject-skipped", "t3_a"]):
+            with self.subTest(extra=extra):
+                code, _, err = self.run_main(args=["--full", *extra])
+                self.assertEqual(code, 2)
+                self.assertIn("--full", err)
+                self.fetch.assert_not_called()
+
+    def test_the_summary_counts_retried_failures(self):
+        manifest_mod.save_manifest({"t3_a": {"post_id": "t3_a", "status": "download_failed",
+                                             "reason": "404"}})
+        _, out, _ = self.run_main([(rows("t3_a"), None)], args=["--full"])
+        self.assertIn("failed_retried=1 failed_cleared=1", out)
+
+
+KILLED_WALK = '''
+import os, sys
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+from pathlib import Path
+import ingest
+import savedlisting as sl
+from listing_fixture import page, thing
+rows = sl.parse_listing(page([thing("t3_a", "https://i.redd.it/a.jpg", "i.redd.it")]))[0]
+calls = []
+def fetch(url):
+    calls.append(url)
+    if len(calls) == 2:
+        os._exit(9)
+    return rows, "https://old.reddit.com/n"
+sl.fetch_page = fetch
+ingest.time.sleep = lambda s: None
+ingest.download_image = lambda url, dest: Path(dest).write_bytes(b"img")
+ingest.STAGING_DIR.mkdir()
+ingest.walk_saved({}, "TestUser", {"downloaded": 0, "skipped": 0, "failed": 0, "pages": 0})
+'''
+
+
+class InterruptedWalkTest(WalkBase):
+    NEXT = "https://old.reddit.com/n"
+
+    def assert_next_run_reaches_the_last_page(self):
+        manifest = manifest_mod.load_manifest()
+        self.assertEqual(list(manifest), ["t3_a"])
+        with self.pages(rows("t3_a"), rows("t3_b"), rows("t3_c")) as fetch:
+            self.walk(manifest)
+        self.assertEqual(fetch.call_count, 3)
+        self.assertIn("didn't finish", self.printed)
+        self.assertEqual(sorted(manifest), ["t3_a", "t3_b", "t3_c"])
+        self.assertFalse(ingest.WALK_MARKER.exists())
+
+    def test_an_error_or_ctrl_c_on_page_two_makes_the_next_run_full(self):
+        for exc in (sl.SavedAuthError("403"), KeyboardInterrupt()):
+            with self.subTest(exc=type(exc).__name__):
+                Path("manifest.json").unlink(missing_ok=True)
+                with mock.patch.object(sl, "fetch_page",
+                                       side_effect=[(rows("t3_a"), self.NEXT), exc]):
+                    with self.assertRaises(type(exc)):
+                        self.walk({})
+                self.assertTrue(ingest.WALK_MARKER.exists())
+                self.assert_next_run_reaches_the_last_page()
+
+    def test_a_killed_process_leaves_the_marker(self):
+        ingest.STAGING_DIR.rmdir()
+        proc = subprocess.run(
+            [sys.executable, "-c", KILLED_WALK, str(REPO / "src"), str(REPO / "tests")],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 9, proc.stderr)
+        self.assertTrue(ingest.WALK_MARKER.exists())
+        self.assert_next_run_reaches_the_last_page()
+
+    def test_the_marker_is_on_disk_before_the_first_save_of_a_normal_walk(self):
+        seen = []
+        real = manifest_mod.save_manifest
+        with mock.patch.object(ingest, "save_manifest", side_effect=lambda m: (
+                seen.append(ingest.WALK_MARKER.exists()), real(m))), \
+                self.pages(rows("t3_a"), rows("t3_b")):
+            self.walk({})
+        self.assertEqual(seen, [True, True])
+        self.assertFalse(ingest.WALK_MARKER.exists())
+
+    def test_a_normal_walk_with_nothing_new_never_writes_the_marker(self):
+        known = {"t3_a": {"post_id": "t3_a", "status": "approved"}}
+        with mock.patch.object(ingest, "_mark_walk_unfinished") as mark, \
+                self.pages(rows("t3_a"), rows("t3_b")) as fetch:
+            self.walk(known)
+        mark.assert_not_called()
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_a_normal_walk_that_reaches_known_posts_clears_its_marker(self):
+        known = {"t3_old": {"post_id": "t3_old", "status": "approved"}}
+        with self.pages(rows("t3_new"), rows("t3_old"), rows("t3_never")) as fetch:
+            self.walk(known)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertFalse(ingest.WALK_MARKER.exists())
+
+    def test_a_full_walk_has_the_marker_before_its_first_request(self):
+        seen = []
+
+        def fetch(url):
+            seen.append(ingest.WALK_MARKER.exists())
+            return rows("t3_a"), None
+
+        with mock.patch.object(sl, "fetch_page", side_effect=fetch):
+            self.walk({"t3_a": {"post_id": "t3_a", "status": "approved"}}, full=True)
+        self.assertEqual(seen, [True])
+        self.assertFalse(ingest.WALK_MARKER.exists())
+
+    def test_a_damaged_marker_still_counts(self):
+        ingest.WALK_MARKER.parent.mkdir()
+        ingest.WALK_MARKER.write_bytes(b"")
+        known = {p: {"post_id": p, "status": "approved"} for p in ("t3_a", "t3_b")}
+        with self.pages(rows("t3_a"), rows("t3_b")) as fetch:
+            self.walk(known)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertFalse(ingest.WALK_MARKER.exists())
+
+    def test_a_page_with_only_comments_does_not_end_the_walk(self):
+        with self.pages([], rows("t3_a")) as fetch:
+            counts = self.walk({})
+        self.assertEqual((fetch.call_count, counts["downloaded"]), (2, 1))
+
+    def test_the_page_cap_clears_the_marker_and_does_not_say_run_again(self):
+        for full in (False, True):
+            with self.subTest(full=full), mock.patch.object(ingest, "MAX_PAGES", 2), \
+                    mock.patch.object(sl, "fetch_page", side_effect=[
+                        (rows("t3_a"), self.NEXT), (rows("t3_b"), self.NEXT)]), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.walk({}, full=full)
+            self.assertNotIn("run ingest again", err.getvalue())
+            self.assertIn("Backfill", err.getvalue())
+            self.assertFalse(ingest.WALK_MARKER.exists())
+
+    def test_the_marker_is_gitignored(self):
+        ignored = (REPO / ".gitignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn("data/walk_unfinished.json*", ignored)
+
+
+class RetryFailedTest(WalkBase):
+    GALLERY = ("https://www.reddit.com/gallery/g", "old.reddit.com")
+
+    def failed(self, key="t3_a", post_id=None, status="download_failed", **kw):
+        return {key: {"post_id": post_id or key, "title": "Old title", "subreddit": "S",
+                      "permalink": "p", "status": status, "reason": "old reason",
+                      "fetched_at": "then", **kw}}
+
+    def full(self, manifest, *listing_rows):
+        with self.pages(list(listing_rows)), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            counts = self.walk(manifest, full=True)
+        self.err = err.getvalue()
+        return counts
+
+    def test_a_single_post_is_filed_again(self):
+        for status in ("download_failed", "error"):
+            with self.subTest(status=status):
+                m = self.failed(status=status)
+                counts = self.full(m, row("t3_a"))
+                self.assertEqual(m["t3_a"]["status"], "pending_review")
+                self.assertNotIn("reason", m["t3_a"])
+                self.assertEqual(counts["downloaded"], 1)
+                self.assertEqual(manifest_mod.load_manifest(), m)
+
+    def test_a_single_post_that_fails_again_only_changes_its_reason(self):
+        import requests
+        for status in ("download_failed", "error"):
+            with self.subTest(status=status), mock.patch.object(
+                    ingest, "download_image", side_effect=requests.RequestException("new reason")):
+                m = self.failed(status=status)
+                want = {**m["t3_a"], "reason": "new reason"}
+                self.full(m, row("t3_a"))
+                self.assertEqual(m, {"t3_a": want})
+                self.assertEqual(manifest_mod.load_manifest(), m)
+
+    def test_an_error_entry_that_is_a_gallery_becomes_its_images(self):
+        m = self.failed("t3_g", status="error")
+        with mock.patch.object(ingest, "fetch_gallery_images",
+                               return_value=[("m1", ".jpg"), ("m2", ".png")]):
+            self.full(m, row("t3_g", *self.GALLERY, is_gallery=True))
+        self.assertEqual(sorted(m), ["t3_g_1", "t3_g_2"])
+
+    def test_an_error_entry_whose_gallery_cannot_be_read_is_kept(self):
+        m = self.failed("t3_g", status="error")
+        with mock.patch.object(ingest, "fetch_gallery_images",
+                               side_effect=redditclient.RedditFetchError("boom")):
+            self.full(m, row("t3_g", *self.GALLERY, is_gallery=True))
+        self.assertEqual((m["t3_g"]["status"], m["t3_g"]["reason"], m["t3_g"]["title"]),
+                         ("error", "gallery_fetch_failed", "Old title"))
+
+    def test_a_post_that_is_now_a_video_becomes_skipped(self):
+        m = self.failed()
+        self.full(m, row("t3_a", "https://v.redd.it/x", "v.redd.it"))
+        self.assertEqual((m["t3_a"]["status"], m["t3_a"]["skip_reason"]), ("skipped", "video_post"))
+
+    def test_a_failed_gallery_image_stores_its_url(self):
+        import requests
+
+        def download(url, dest):
+            if "m2" in url:
+                raise requests.RequestException("nope")
+            self._download(url, dest)
+
+        m = {}
+        with mock.patch.object(ingest, "fetch_gallery_images",
+                               return_value=[("m1", ".jpg"), ("m2", ".png")]), \
+                mock.patch.object(ingest, "download_image", side_effect=download), \
+                self.pages([row("t3_g", *self.GALLERY, is_gallery=True)]):
+            self.walk(m)
+        self.assertEqual((m["t3_g_2"]["status"], m["t3_g_2"]["image_url"]),
+                         ("download_failed", "https://i.redd.it/m2.png"))
+
+    def test_only_the_failed_gallery_images_are_downloaded_from_the_stored_url(self):
+        siblings = {f"t3_g_{i}": {"post_id": "t3_g", "image_index": i, "status": s}
+                    for i, s in ((1, "archived"), (3, "rejected"))}
+        m = {**{k: dict(v) for k, v in siblings.items()},
+             **self.failed("t3_g_2", "t3_g", image_index=2, crosspost_root_subreddit="Root",
+                           image_url="https://i.redd.it/m2.png")}
+        with mock.patch.object(ingest, "fetch_gallery_images") as gallery_page:
+            counts = self.full(m, row("t3_g", *self.GALLERY, is_gallery=True))
+        gallery_page.assert_not_called()
+        self.assertEqual(self.downloaded, ["https://i.redd.it/m2.png"])
+        entry = m["t3_g_2"]
+        self.assertEqual((entry["status"], Path(entry["local_path"]).name, entry["image_index"],
+                          entry["title"], entry["crosspost_root_subreddit"]),
+                         ("pending_review", "t3_g_2.png", 2, "Old title", "Root"))
+        self.assertNotIn("reason", entry)
+        self.assertEqual({k: m[k] for k in siblings}, siblings)
+        self.assertEqual(counts["downloaded"], 1)
+
+    def test_a_gallery_image_that_fails_again_only_changes_its_reason(self):
+        m = self.failed("t3_g_2", "t3_g", image_index=2, image_url="https://i.redd.it/m2.png")
+        want = {**m["t3_g_2"], "reason": "gone"}
+        with mock.patch.object(ingest, "download_image", side_effect=OSError("gone")):
+            self.full(m, row("t3_g", *self.GALLERY, is_gallery=True))
+        self.assertEqual(m, {"t3_g_2": want})
+
+    def test_a_gallery_image_without_a_stored_url_is_left_alone_and_logged(self):
+        m = self.failed("t3_g_2", "t3_g", image_index=2)
+        want = {"t3_g_2": dict(m["t3_g_2"])}
+        with mock.patch.object(ingest, "fetch_gallery_images") as gallery_page:
+            self.full(m, row("t3_g", *self.GALLERY, is_gallery=True))
+        gallery_page.assert_not_called()
+        self.assertEqual((m, self.downloaded), (want, []))
+        self.assertIn("t3_g_2", self.err)
+        self.assertIn("no stored image address", self.err)
+
+    def test_every_other_status_is_left_alone(self):
+        m = {f"t3_{s}": {"post_id": f"t3_{s}", "status": s}
+             for s in ("pending_review", "approved", "archived", "rejected", "skipped")}
+        before = {k: dict(v) for k, v in m.items()}
+        self.full(m, *rows(*m))
+        self.assertEqual((m, self.downloaded), (before, []))
+
+    def test_a_normal_walk_does_not_retry(self):
+        m = self.failed()
+        before = {k: dict(v) for k, v in m.items()}
+        with self.pages(rows("t3_new", "t3_a")):
+            self.walk(m)
+        self.assertEqual(m["t3_a"], before["t3_a"])
+
+    def test_a_post_listed_twice_is_retried_once(self):
+        with mock.patch.object(ingest, "download_image", side_effect=OSError("x")) as download:
+            self.full(self.failed(), row("t3_a"), row("t3_a"))
+        self.assertEqual(download.call_count, 1)
+
+    def test_an_interrupted_walk_also_retries(self):
+        ingest._mark_walk_unfinished()
+        m = self.failed()
+        with self.pages(rows("t3_a")):
+            self.walk(m)
+        self.assertEqual(m["t3_a"]["status"], "pending_review")
 
 
 class AuthMessageTest(unittest.TestCase):

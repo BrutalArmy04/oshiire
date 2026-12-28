@@ -1241,6 +1241,26 @@ class RenderContractTest(unittest.TestCase):
                 continue
             self.assertIn("page-hidden", render[p]["elem_classes"])
 
+    def test_the_full_list_box_starts_unticked_and_reaches_the_job(self):
+        review = self.review
+        box = review.ingest_full_chk
+        self.assertFalse(box.value)
+        self.assertEqual(box.label, "Check my whole saved list (takes a few minutes)")
+        click = next(f for f in review.demo.fns.values()
+                     if (review.ingest_run_btn._id, "click") in f.targets)
+        self.assertEqual([c._id for c in click.inputs], [box._id])
+        self.assertIn(box._id, [c._id for c in click.outputs])
+        for ticked in (False, True):
+            with self.subTest(ticked=ticked), \
+                    mock.patch.object(review, "_job_stream", return_value=iter(())) as stream:
+                list(review.on_ingest_run(ticked))
+                self.assertEqual("--full" in stream.call_args.args[0][0].argv, ticked)
+                done = stream.call_args.kwargs["extra_done"](True)
+                self.assertIs(done[box]["value"], False)
+        self.assertEqual(len(review._reset_ingest()), len(review._ingest_reset_outputs))
+        self.assertIs(review._reset_ingest()[-1]["value"], False)
+        self.assertIs(review._ingest_reset_outputs[-1], box)
+
     def test_ingest_nothing_new_shows_the_freeup_button(self):
         """A nothing-new Ingest success reveals the Free up space button and says
         why; a with-images success hides it (Go to Review is offered instead)."""

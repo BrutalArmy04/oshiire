@@ -32,16 +32,12 @@ from pathlib import Path
 from urllib.parse import quote, urlparse, urlsplit
 
 import redditclient
-from useragent import build_headers, is_login_wall
+from useragent import build_headers, has_logout_marker, is_login_wall
 
 LISTING_HOST = "old.reddit.com"
 WWW_ORIGIN = "https://www.reddit.com"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 
-_LOGOUT_RE = re.compile(
-    r'<form[^>]*logout|href="[^"]*logout|class="[^"]*\blogout\b',
-    re.IGNORECASE,
-)
 _HEADER_RE = re.compile(r'id="header-bottom-right"')
 _HEADER_SPAN = 2500
 _HEADER_USER_RE = re.compile(r'href="(?:https?://[^"/]*)?/user/([^/"?#]+)', re.IGNORECASE)
@@ -72,11 +68,6 @@ class SavedListingError(Exception):
 def listing_url(username):
     """The first page of `username`'s saved listing."""
     return f"https://{LISTING_HOST}/user/{quote(username.strip().lstrip('/'), safe='')}/saved/"
-
-
-def has_logout_marker(text):
-    """True when the page has the logout form/link only a logged-in page shows."""
-    return bool(_LOGOUT_RE.search(text or ""))
 
 
 def logged_in_account(text):

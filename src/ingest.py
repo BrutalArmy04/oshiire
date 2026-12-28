@@ -15,9 +15,11 @@ downloaded file: putting one in the review queue would hand the UI an entry
 with no image to show, judge, or delete.
 """
 import argparse
+import json
 import os
 import re
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +28,7 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 import requests
 from dotenv import load_dotenv
 
+import fsutil
 import redditclient
 import runlock
 import savedlisting
@@ -143,7 +146,7 @@ def fetch_gallery_images(permalink):
 def _build_gallery_entries(post_id, title, subreddit, permalink, fetched_at, images):
     """Downloads each (media_id, ext) in `images` (1-based gallery order) and
     returns {gallery_key: entry} to merge into the manifest. Shared by the
-    fresh-RSS path and retry_skipped_galleries so per-image download/entry
+    saved-list walk and retry_skipped_galleries so per-image download/entry
     construction isn't duplicated. A per-image download failure just yields a
     download_failed entry for that image -- siblings are unaffected."""
     entries = {}
@@ -162,7 +165,8 @@ def _build_gallery_entries(post_id, title, subreddit, permalink, fetched_at, ima
         try:
             download_image(image_url, local_path)
         except requests.RequestException as exc:
-            entries[key] = {**base, "status": "download_failed", "reason": str(exc)}
+            entries[key] = {**base, "image_url": image_url,
+                            "status": "download_failed", "reason": str(exc)}
             continue
         entries[key] = {
             **base,
@@ -344,6 +348,13 @@ PAGE_DELAY_S = 3
 MAX_PAGES = 45
 RATE_LIMIT_BACKOFF = [30, 60, 120, 240]  # seconds, as backfill's
 
+# Exists while a walk has work it has not finished; see walk_saved. Only its
+# presence matters, the start time inside is for a person reading it.
+WALK_MARKER = Path("data/walk_unfinished.json")
+
+# What a full walk tries again. Every other status is left alone.
+FAILED_STATUSES = {"download_failed", "error"}
+
 COOKIE_FIX = (
     "Copy a fresh login cookie into REDDIT_SESSION_COOKIE (Settings -> App -> "
     "setup window), then run ingest again."
@@ -475,16 +486,129 @@ def _fetch_with_backoff(url):
             time.sleep(wait)
 
 
-def walk_saved(manifest, username, counts):
+def _mark_walk_unfinished():
+    """Put WALK_MARKER on disk, atomically. Already there: nothing to do."""
+    if WALK_MARKER.exists():
+        return
+    WALK_MARKER.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(WALK_MARKER.parent),
+                                    prefix=WALK_MARKER.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"started": datetime.now(timezone.utc).isoformat()}, f)
+        fsutil.replace(tmp_name, WALK_MARKER)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _clear_walk_marker():
+    try:
+        WALK_MARKER.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"couldn't remove {WALK_MARKER} ({exc}); the next ingest will check "
+              "your whole saved list again.", file=sys.stderr)
+
+
+def _failed_keys_by_post(manifest):
+    """{post_id: [manifest keys]} for every entry a full walk should try again."""
+    failed = {}
+    for key, entry in manifest.items():
+        if entry.get("status") in FAILED_STATUSES:
+            failed.setdefault(entry.get("post_id"), []).append(key)
+    return failed
+
+
+def _retry_failed_image(entry, key, counts):
+    """Download one failed gallery image again from its stored image_url. True
+    when the entry changed. Success makes it pending_review; another failure only
+    updates its reason."""
+    image_url = entry.get("image_url")
+    if not image_url:
+        print(f"{key} failed to download earlier and has no stored image address, "
+              "so it can't be retried; left as it is.", file=sys.stderr)
+        return False
+    counts["retried"] += 1
+    local_path = STAGING_DIR / f"{key}{Path(urlparse(image_url).path).suffix or '.jpg'}"
+    try:
+        download_image(image_url, local_path)
+    except Exception as exc:
+        print(f"retry failed for {key}: {exc}", file=sys.stderr)
+        entry["reason"] = str(exc)
+        return True
+    entry.pop("reason", None)
+    entry.update(local_path=str(local_path), status="pending_review",
+                 fetched_at=datetime.now(timezone.utc).isoformat())
+    counts["cleared"] += 1
+    counts["downloaded"] += 1
+    return True
+
+
+def _refile_failed_post(manifest, row, counts, state):
+    """File a failed post again from its listing row. The attempt goes into a
+    scratch manifest first, so another failure can keep the old entry and only
+    update its reason."""
+    post_id = row["post_id"]
+    counts["retried"] += 1
+    attempt, tally = {}, {"downloaded": 0, "skipped": 0, "failed": 0}
+    ingest_row(attempt, row, tally, state)
+
+    result = attempt.get(post_id)
+    if result is not None and (
+            result["status"] in FAILED_STATUSES
+            or result.get("skip_reason") in RETRYABLE_SKIP_REASONS):
+        reason = result.get("reason") or result.get("skip_reason") or ""
+        print(f"retry failed for {post_id}: {reason}", file=sys.stderr)
+        manifest[post_id]["reason"] = reason
+        return
+
+    if result is None:  # it was a gallery: per-image entries replace the one
+        del manifest[post_id]
+    manifest.update(attempt)
+    counts["cleared"] += 1
+    for name, n in tally.items():
+        counts[name] += n
+
+
+def _retry_failed(manifest, row, keys, counts, state):
+    """Try a listed post's failed entries again. True when anything changed."""
+    changed = False
+    for key in keys:
+        if "image_index" in manifest[key]:
+            changed |= _retry_failed_image(manifest[key], key, counts)
+        elif key == row["post_id"] and f"{key}_1" not in manifest:
+            _refile_failed_post(manifest, row, counts, state)
+            changed = True
+    return changed
+
+
+def walk_saved(manifest, username, counts, full=False):
     """Walk the saved listing newest-first, filing every unknown post.
 
-    Stops at the first page with NO unknown post_id (everything past it was seen
-    on an earlier run), at the last page, or at MAX_PAGES. The manifest is saved
+    A normal walk stops at the first page whose posts are all known; a full walk
+    (`--full`, or after an interrupted one) goes on to the last page. Both stop at
+    MAX_PAGES. A full walk also retries failed downloads, and keeps WALK_MARKER on
+    disk from before its first request until it ends; a normal walk writes the
+    marker just before its first save. The manifest is saved
     after each page that added something, so a crash or a refusal mid-walk keeps
     the pages already done. Auth/rate-limit/listing errors propagate to the
     caller AFTER those saves; `counts["pages"]` is the pages fetched so far."""
     known = known_post_ids(manifest)
     state = {"auth_wall_warned": False}
+    counts.setdefault("retried", 0)
+    counts.setdefault("cleared", 0)
+    if full:
+        print("Checking your whole saved list, as asked.")
+    elif WALK_MARKER.exists():
+        full = True
+        print("The last check of your saved list didn't finish, so this one goes "
+              "through the whole list.")
+    if full:
+        _mark_walk_unfinished()
+    failed = _failed_keys_by_post(manifest) if full else {}
     url = savedlisting.listing_url(username)
     while url and counts["pages"] < MAX_PAGES:
         if counts["pages"]:
@@ -493,18 +617,33 @@ def walk_saved(manifest, username, counts):
         counts["pages"] += 1
 
         fresh = [row for row in rows if row["post_id"] not in known]
-        if not fresh:
-            return
+        if rows and not fresh and not full:
+            url = None
+            break
+        changed = bool(fresh)
+        for row in rows:
+            keys = failed.pop(row["post_id"], None)
+            if keys:
+                changed |= _retry_failed(manifest, row, keys, counts, state)
         for row in fresh:
             if row["post_id"] in known:
                 continue
             known.add(row["post_id"])
             ingest_row(manifest, row, counts, state)
-        save_manifest(manifest)
+        if changed:
+            _mark_walk_unfinished()
+            save_manifest(manifest)
         url = next_url
     if url:
-        print(f"stopped at the {MAX_PAGES}-page limit; run ingest again to continue "
-              "further back.", file=sys.stderr)
+        print(f"stopped at the {MAX_PAGES}-page limit, further back than Reddit's list "
+              "normally goes. Use Backfill for older saves.", file=sys.stderr)
+    _clear_walk_marker()
+
+
+def _retry_summary(counts):
+    if not counts["retried"]:
+        return ""
+    return f" failed_retried={counts['retried']} failed_cleared={counts['cleared']}"
 
 
 def _parse_args():
@@ -519,7 +658,14 @@ def _parse_args():
                              "or every retryable skipped entry when given none.")
     parser.add_argument("--reject-skipped", nargs="+", metavar="KEY",
                         help="Mark the given skipped entr(ies) rejected to close them out.")
-    return parser.parse_args()
+    parser.add_argument("--full", action="store_true",
+                        help="Check your whole saved list instead of stopping at the first "
+                             "page of posts already known, and retry failed downloads.")
+    args = parser.parse_args()
+    if args.full and (args.list_skipped or args.reject_skipped
+                      or args.retry_skipped is not None):
+        parser.error("--full can't be combined with the --*-skipped options")
+    return args
 
 
 def main():
@@ -561,10 +707,11 @@ def main():
     manifest = load_manifest()
     STAGING_DIR.mkdir(parents=True, exist_ok=True)
 
-    counts = {"downloaded": 0, "skipped": 0, "failed": 0, "pages": 0}
+    counts = {"downloaded": 0, "skipped": 0, "failed": 0, "pages": 0,
+              "retried": 0, "cleared": 0}
     failure = None
     try:
-        walk_saved(manifest, username, counts)
+        walk_saved(manifest, username, counts, full=args.full)
     except savedlisting.SavedAuthError as exc:
         failure = f"{savedlisting.auth_message(exc, username)} {COOKIE_FIX}"
     except savedlisting.SavedRateLimited as exc:
@@ -576,7 +723,7 @@ def main():
     if failure:
         save_manifest(manifest)
         print(f"downloaded={counts['downloaded']} skipped={counts['skipped']} "
-              f"failed={counts['failed']} pages={counts['pages']}")
+              f"failed={counts['failed']} pages={counts['pages']}{_retry_summary(counts)}")
         sys.stdout.flush()
         # Last, so the job page's "Ingest failed: ..." shows the reason.
         print(failure, file=sys.stderr)
@@ -591,6 +738,7 @@ def main():
         f"downloaded={counts['downloaded']} skipped={counts['skipped']} "
         f"failed={counts['failed']} tagged={len(tagged)} pages={counts['pages']} "
         f"gallery_retried={retry_counts['retried']} gallery_expanded={retry_counts['expanded']}"
+        f"{_retry_summary(counts)}"
     )
 
 

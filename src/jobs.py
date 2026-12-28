@@ -54,10 +54,10 @@ class Step:
     cooldown_s: int = 0
 
 
-def ingest_steps():
+def ingest_steps(full=False):
     """The ingest pipeline plus the hash/tag tail: fetch, hash, tag."""
     return [
-        Step("Ingest", [_script("ingest.py")], "stop"),
+        Step("Ingest", [_script("ingest.py")] + (["--full"] if full else []), "stop"),
         Step("Hash new images", [_script("imagemeta.py"), "warm"], "continue"),
         Step("AI tagging", [_script("ai_tag.py")], "continue"),
     ]

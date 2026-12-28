@@ -8,7 +8,7 @@ downloads + gallery permalinks), `backfill.py` (the CSV sweep), `calibrate.py`
 card to sign) -- so it lives here rather than being retyped in each.
 
 STDLIB ONLY, DELIBERATELY. This module exists to be importable from anywhere
-without dragging anything along: importing it pulls in `os` and nothing else.
+without dragging anything along: importing it pulls in only the stdlib and `version`.
 That is what lets `calibrate.py` share the definition while staying independent
 of the pipeline modules (manifest/tag), which was the whole reason it had its
 own copy before.
@@ -21,6 +21,8 @@ rate-limit complaint impossible to attribute. Keep it a parameter, not a
 constant.
 """
 import os
+import re
+from urllib.parse import parse_qs, urlsplit
 
 from version import __version__
 
@@ -33,6 +35,11 @@ DESCRIPTION = "personal saved-feed archiver"
 # Used when REDDIT_USERNAME is blank. Deliberately still a route to a human:
 # an unattributed UA is what Reddit's etiquette guidelines ask you not to send.
 FALLBACK_CONTACT = "contact via GitHub issues"
+
+_LOGOUT_RE = re.compile(
+    r'<form[^>]*logout|href="[^"]*logout|class="[^"]*\blogout\b',
+    re.IGNORECASE,
+)
 
 
 def build_user_agent(product: str = DEFAULT_PRODUCT) -> str:
@@ -84,18 +91,35 @@ def build_headers(product: str = DEFAULT_PRODUCT, *, over18: bool = False,
     return headers
 
 
+def has_logout_marker(text):
+    """True when the page has the logout form/link only a logged-in page shows."""
+    return bool(_LOGOUT_RE.search(text or ""))
+
+
+def _is_login_url(url: str) -> bool:
+    """True for the login page itself. The path must be exactly /login: a post's
+    title slug can contain the word."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return (parts.path in ("/login", "/login/")
+            or "lor2" in parse_qs(parts.query).get("reason", []))
+
+
 def is_login_wall(final_url: str, text: str) -> bool:
     """True when a 200 response is old.reddit's login page, not the content.
 
     The login wall is served as a normal 200, so status codes cannot tell it
     apart from a real page. The redirect target is the reliable signal --
-    old.reddit sends you to `/login?dest=...&reason=lor2` -- so the final URL
-    is checked first; the body markers are a fallback for the case where the
-    caller could not hand back a post-redirect URL.
+    old.reddit sends you to `/login?dest=...&reason=lor2` -- so the final URL's
+    path and query are checked first; the body markers count only when the page
+    has no logout marker.
     """
-    url = final_url or ""
-    if "/login" in url or "reason=lor2" in url:
+    if _is_login_url(final_url or ""):
         return True
 
     body = text or ""
+    if has_logout_marker(body):
+        return False
     return "reason=lor2" in body or "Log in to use old Reddit" in body

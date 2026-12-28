@@ -63,6 +63,9 @@ data/run.lock
 data/jobs.log
 data/jobs.prev.log
 
+# Marks a saved-list walk that hasn't finished (ingest.py). Machine-local.
+data/walk_unfinished.json*
+
 # App preferences the app writes itself (launch mode). Machine-local; not a
 # secret (secrets live in .env, which the app never writes), but per-machine.
 data/settings.json
