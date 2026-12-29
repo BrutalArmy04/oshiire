@@ -87,6 +87,7 @@ from shortname import (
     ArchiveUnavailable,
     canonicalize_series,
     create_series,
+    find_character_alias_match,
     find_character_folder_match,
     folder_name_problem,
     franchise_folder_and_def,
@@ -2796,8 +2797,9 @@ def _character_alias_candidate(franchise_list, character_list, crossover=False,
       reach this function (`_map_choices` returns nothing for these names, so
       the next question is this one), so this is a live path, not a theoretical
       one.
-    * NESTED style with a non-empty roster. For flat/shortname the name never
-      reaches the path, and an alias has to point AT something.
+    * NESTED style. An empty roster counts too, unless the franchise sets
+      "fallback": "root", because its images already file without a character
+      folder. For flat/shortname the name never reaches the path.
 
     DECIDED: the reviewer has already answered the routing question on this
     screen, so asking a second time is noise. Each of these is a control the
@@ -2855,8 +2857,8 @@ def _character_validation_md(character_list, franchise_list, crossover=False,
                              known_series=False):
     """Inline, read-only advisory: which typed character names DON'T resolve to
     a folder, each with a closest-folder suggestion. A sibling of
-    _character_alias_candidate, gated the SAME way so the inline hint and the
-    Accept-time alias prompt agree on when a name should resolve:
+    _character_alias_candidate, gated the same way, except that this hint stays
+    silent on an empty roster, where there is no folder to suggest:
 
     * silent unless EXACTLY ONE franchise (multi-franchise can't tell which
       roster a name belongs to), that franchise resolves to a NESTED def with a
@@ -2954,9 +2956,10 @@ def _franchise_validation_md(franchise_list):
 
 
 def _character_alias_prompt_md(pending):
-    """The four answers, described by what each one actually does.
+    """The panel's answers, described by what each one actually does.
 
-    Two of them decide where the image files and two don't, and that split is
+    Three of them (Save alternate name, Create folder, Always file to group)
+    decide where the image files and two don't, and that split is
     the thing the reviewer has to see: "stop asking" is a decision about the
     PROMPT, not about routing, and reading it as "ignore this name" would be
     read as "file it somewhere sensible" -- which nothing here does.
@@ -2980,7 +2983,7 @@ def _character_alias_prompt_md(pending):
             f"future one tagged “{name}” files there."
         )
     parts.extend([
-        f"**Create folder in {folder}** — creates **{folder}/<name>/** in the archive, "
+        f"**Create folder in {folder}** — creates **{folder}/{name}/** in the archive, "
         f"adds it to **{folder}**, and files this image and future ones there (saving "
         f"“{name}” as an alternate if you change the name).",
         f"**Always file to {group}** — “{name}” goes to "
@@ -3078,8 +3081,14 @@ def _finalize_accept(pending):
         resolve._roll_back(backup, layout_before)
         remove_empty_folders(made)
         if pending.get("stage"):
-            pending["alias_answer"] = None
-            pending["alias_create_folder"] = None
+            stage = pending["stage"]
+            if stage == "code":
+                pending["code"] = None
+            elif stage == "subreddit":
+                pending["map_answer"] = None
+            elif stage == "character":
+                pending["alias_answer"] = None
+                pending["alias_create_folder"] = None
             _panel_serial += 1
             pending["serial"] = _panel_serial
             pending_accept = pending
@@ -3287,6 +3296,7 @@ def on_code_confirm(code_text):
         return _render_current()
     code = (code_text or "").strip()
     pending["code_typed"] = code
+    pending["code"] = None
     problem = shortname_code_problem(code)
     if not problem:
         taken_by = find_shortname_collision(Path(layout["shortname_file"]), code, pending["code_for"])
@@ -3308,6 +3318,8 @@ def on_map_prompt_confirm(choice):
         pending["map_answer"] = (parsed["franchise"][0], parsed["characters"][0])
     elif choice == "franchise_only":
         pending["map_answer"] = (parsed["franchise"][0],)
+    else:
+        pending["map_answer"] = None
 
     # Chain, don't finalize: the two questions are independent, so a subreddit
     # answer must not swallow an unlearned character name. The accept stays
@@ -3315,12 +3327,13 @@ def on_map_prompt_confirm(choice):
     return _next_question(pending)
 
 
-def _commit_pending_accept(alias_answer=None):
+def _commit_pending_accept(alias_answer=None, alias_create_folder=None):
     """Finish the deferred accept held in pending_accept."""
     pending = pending_accept
     if pending is None or pending["stage"] != "character":
         return _render_current()
     pending["alias_answer"] = alias_answer
+    pending["alias_create_folder"] = alias_create_folder
     return _finalize_accept(pending)
 
 
@@ -3384,6 +3397,16 @@ def on_character_alias_create(folder_name_text):
         )
 
     franchise_def = (layout.get("franchises") or {}).get(folder) or {}
+    alias_target = find_character_alias_match(folder, franchise_def, final_name, layout)
+    if alias_target is not None:
+        if pending.get("alias_choices"):
+            return _render_current(
+                f"“{final_name}” is already an alternate name for “{alias_target}” in {folder} — "
+                f"pick “{alias_target}” under Save alternate name instead."
+            )
+        return _render_current(
+            f"“{final_name}” is already an alternate name for “{alias_target}” in {folder}."
+        )
     existing, is_reversed = find_character_folder_match(
         franchise_def.get("characters") or [], final_name
     )
@@ -3403,8 +3426,7 @@ def on_character_alias_create(folder_name_text):
         if resolve_character(folder, layout["franchises"][folder], variant, layout) is None:
             save_character_alias(folder, variant, final_name, layout)
 
-    pending["alias_create_folder"] = f"{folder}/{final_name}"
-    return _commit_pending_accept(write_character)
+    return _commit_pending_accept(write_character, alias_create_folder=f"{folder}/{final_name}")
 
 
 @_on_page
@@ -5266,7 +5288,7 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
                             label="New folder name", max_lines=1, elem_classes=["nospell"],
                         )
                         char_alias_create_btn = gr.Button("Create folder", variant="primary")
-                    # The two persistent answers. Static like the pair above --
+                    # The two persistent answers. Static like char_alias_skip_btn above --
                     # deliberately NOT in `outputs`: the panel's visibility is
                     # carried by char_alias_group, and adding a component to
                     # that list changes the repaint contract every handler has
@@ -5336,7 +5358,7 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
     end_undo_btn.click(fn=on_undo, inputs=[page_box], outputs=outputs)
     review_skipped_btn.click(fn=on_review_skipped, inputs=[page_box], outputs=outputs)
     # Client-side only: no server round-trip, not in `outputs`, no effect on the
-    # render contract (EXPECTED_OUTPUT_COUNT stays 27).
+    # render contract (EXPECTED_OUTPUT_COUNT is unaffected).
     fullscreen_btn.click(fn=None, inputs=None, outputs=None, js=FULLSCREEN_JS)
 
     # Live inline character/folder validation. .change() (not .input) is

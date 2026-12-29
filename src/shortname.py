@@ -673,13 +673,34 @@ def find_character_folder_match(characters, name: str):
     return None, False
 
 
+def find_character_alias_match(folder_name: str, franchise_def: dict, name: str, layout: dict):
+    """Return the folder name `name` is already an alternate name for in
+    `folder_name`, matching as resolve_character does (normalize_name_key,
+    direct then two-token reversed), or None."""
+    if not name or not folder_name:
+        return None
+    aliases = (layout.get("character_aliases") or {}).get(folder_name) or {}
+    if not aliases:
+        return None
+    characters = (franchise_def or {}).get("characters") or []
+    for candidate_name in (name, reversed_name_variant(name)):
+        if not candidate_name:
+            continue
+        alias_key, alias_target = _lookup_character(aliases, candidate_name)
+        if alias_key is not None and alias_target:
+            matched, _ = _lookup_character(characters, alias_target)
+            return matched if matched is not None else alias_target
+    return None
+
+
 def _validate_new_series_folder(layout: dict, folder: str) -> str:
     """Returns the stripped folder name, or raises ValueError when it can't be a
     NEW flat franchise folder in `layout`. The checks, and why each matters:
 
       - empty: there is no folder to create;
       - contains a character Windows/Drive forbids in a path segment
-        (``/ \\ < > : " | ? *``), or ends with a dot or space: the name becomes
+        (``/ \\ < > : " | ? *``), ends with a dot or space, or is a Windows
+        reserved name (CON, PRN, AUX, NUL, COM1-9, LPT1-9): the name becomes
         a real directory, so one the filesystem would reject (or silently trim)
         must be refused here, not at move time;
       - already a `franchises` key (lookup_ci, the same case-insensitive rule

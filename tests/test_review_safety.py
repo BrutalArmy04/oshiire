@@ -165,6 +165,71 @@ class CancelTest(SafetyCase):
         self.assertEqual(self.review.layout["character_aliases"], {})
         self.assertEqual(self.review.manifest["t3_p1"]["status"], "pending_review")
 
+    def test_map_prompt_retry_after_failed_save_clears_or_updates_answer(self):
+        # Fail with "both", retry with "once": the stale subreddit answer must be cleared.
+        self.accept("Luna", "Moon Saga")
+        self.assertEqual(self.review.pending_accept["stage"], "subreddit")
+        before = self.everything()
+        with self.failing(self.review):
+            render = self.do("map_prompt_confirm", "both")
+        self.assertIn("nothing was saved", self.header(render))
+        self.assertEqual(self.review.pending_accept["stage"], "subreddit")
+        self.assertEqual(self.everything(), before)
+
+        self.do("map_prompt_confirm", "once")
+        self.assertIsNone(self.review.pending_accept)
+        self.assertEqual(self.on_disk()["t3_p1"]["status"], "approved")
+        self.assertNotIn("newsub", self.on_disk("subreddit_map.json"))
+
+        # Reverse: fail with "once", retry with "both" saves the subreddit mapping.
+        self.do("undo")
+        self.accept("Luna", "Moon Saga")
+        self.assertEqual(self.review.pending_accept["stage"], "subreddit")
+        before = self.everything()
+        with self.failing(self.review):
+            render = self.do("map_prompt_confirm", "once")
+        self.assertIn("nothing was saved", self.header(render))
+        self.assertEqual(self.review.pending_accept["stage"], "subreddit")
+        self.assertEqual(self.everything(), before)
+
+        self.do("map_prompt_confirm", "both")
+        self.assertIsNone(self.review.pending_accept)
+        self.assertEqual(self.on_disk()["t3_p1"]["status"], "approved")
+        self.assertEqual(
+            self.on_disk("subreddit_map.json")["newsub"],
+            {"franchise": "Moon Saga", "character": "Luna"},
+        )
+
+    def test_code_and_character_retries_after_failed_save_drop_stale_answers(self):
+        # Move to t3_p2 (MappedSub) so code / character is the final panel.
+        self.do("skip")
+        self.accept("", "呪術廻戦", known=True)
+        self.assertEqual(self.review.pending_accept["stage"], "code")
+        with self.failing(self.review):
+            render = self.do("code_confirm", "JJK")
+        self.assertIn("nothing was saved", self.header(render))
+        self.assertEqual(self.review.pending_accept["stage"], "code")
+        self.assertIsNone(self.review.pending_accept["code"])
+        self.do("code_confirm", "JJ2")
+        self.assertIsNone(self.review.pending_accept)
+        shortnames = Path("known_series_names.txt").read_text(encoding="utf-8")
+        self.assertIn("JJ2 = 呪術廻戦", shortnames)
+        self.assertNotIn("JJK = 呪術廻戦", shortnames)
+
+        # Character panel: fail with create, retry with skip leaves no folder and no layout change.
+        self.do("undo")
+        self.accept("Selene", "Moon Saga")
+        self.assertEqual(self.review.pending_accept["stage"], "character")
+        with self.failing(self.review):
+            render = self.do("character_alias_create", "Selene")
+        self.assertIn("nothing was saved", self.header(render))
+        self.assertEqual(self.review.pending_accept["stage"], "character")
+        self.assertIsNone(self.review.pending_accept["alias_create_folder"])
+        self.do("character_alias_skip")
+        self.assertIsNone(self.review.pending_accept)
+        self.assertFalse(Path("archive/Moon Saga/Selene").exists())
+        self.assertNotIn("Selene", self.on_disk("layout.json")["franchises"]["Moon Saga"]["characters"])
+
     def test_a_reloaded_page_gets_the_open_panel_and_the_typing_back(self):
         self.accept("Selene", "Moon Saga", wallpaper="pc")
         render = self.quiet(self.review._review_open, "")

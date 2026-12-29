@@ -61,9 +61,23 @@ class ReviewCreateCharacterFolderTest(CreateFolderBase):
         self.assertEqual(render[r.char_alias_new_folder_box], "Selene")
         self.assertEqual(render[r.char_alias_create_btn]["value"], "Create folder in Moon Saga")
         self.assertIn("Create folder in Moon Saga", render[r.char_alias_md])
+        self.assertIn("Moon Saga/Selene/", render[r.char_alias_md])
+        self.assertNotIn("<name>", render[r.char_alias_md])
         self.assertIn("Save alternate name", render[r.char_alias_md])
         self.assertEqual(render[r.char_alias_dropdown]["elem_classes"], [])
         self.assertEqual(render[r.char_alias_save_btn]["elem_classes"], [])
+
+    def test_prompt_md_shows_real_path_with_tagged_name_and_no_html_placeholder(self):
+        render = self._open_character_panel("Danica", "Moon Saga")
+        md = render[self.review.char_alias_md]
+        self.assertIn("Moon Saga/Danica/", md)
+        self.assertNotIn("<name>", md)
+
+        # Typing a different (refused) folder name keeps showing the tagged name's real path.
+        render2 = self.do("character_alias_create", "CON")
+        md2 = render2[self.review.char_alias_md]
+        self.assertIn("Moon Saga/Danica/", md2)
+        self.assertNotIn("<name>", md2)
 
     def test_create_with_tagged_name_creates_folder_updates_layout_and_routes(self):
         self._open_character_panel("Selene", "Moon Saga")
@@ -305,6 +319,46 @@ class ReviewCreateCharacterFolderTest(CreateFolderBase):
                 self.assertIsNotNone(self.review.pending_accept)
                 self.assertEqual(self.everything(), before)
 
+    def test_refuses_existing_character_alias_and_preserves_it(self):
+        aliased_layout = {
+            **EXTRA_LAYOUT,
+            "character_aliases": {
+                "Moon Saga": {"Moon Girl": "Luna", "Kuki": "Shinobu Kuki"},
+            },
+        }
+        self.write("layout.json", aliased_layout)
+        self.restart()
+
+        self._open_character_panel("Selene", "Moon Saga")
+        before = self.everything()
+        for typed, expected in (
+            ("Moon Girl", "Luna"),
+            ("moon-girl", "Luna"),
+            ("moongirl", "Luna"),
+            ("Girl Moon", "Luna"),
+            ("girl  moon", "Luna"),
+            ("Kuki", "Shinobu Kuki"),
+            ("kuki", "Shinobu Kuki"),
+        ):
+            with self.subTest(typed=typed):
+                render = self.do("character_alias_create", typed)
+                self.assertIn(expected, self.header(render))
+                self.assertIn("alternate name", self.header(render))
+                self.assertEqual(self.current(), "t3_p1")
+                self.assertIsNotNone(self.review.pending_accept)
+                self.assertFalse((Path("archive/Moon Saga") / typed.strip()).exists())
+                self.assertEqual(self.everything(), before)
+
+        # An alias in Moon Saga does not block creating that folder in another franchise.
+        self.do("undo")
+        self._open_character_panel("Moon Girl", "Empty Nest")
+        self.do("character_alias_create", "Moon Girl")
+        self.assertTrue(Path("archive/Empty Nest/Moon Girl").is_dir())
+        self.assertEqual(
+            self.on_disk("layout.json")["character_aliases"]["Moon Saga"],
+            {"Moon Girl": "Luna", "Kuki": "Shinobu Kuki"},
+        )
+
     def test_empty_nested_franchise_opens_panel_hides_and_refuses_save_alternate(self):
         render = self._open_character_panel("Selene", "Empty Nest")
         r = self.review
@@ -398,6 +452,35 @@ class ResolveFolderValidationTest(CreateFolderBase):
         out = self.solve("create_character_folder", "Kuki Shinobu")
         self.assertIn("Shinobu Kuki", out[0])
         self.assertEqual(self.everything(), before)
+
+    def test_resolve_character_folder_refuses_existing_character_alias_and_preserves_it(self):
+        aliased_layout = {
+            **EXTRA_LAYOUT,
+            "character_aliases": {
+                "Moon Saga": {"Moon Girl": "Luna", "Kuki": "Shinobu Kuki"},
+            },
+        }
+        self.write("layout.json", aliased_layout)
+        self.restart()
+
+        self._go_to("t3_p1")
+        before = self.everything()
+        for typed, expected in (
+            ("Moon Girl", "Luna"),
+            ("moon-girl", "Luna"),
+            ("moongirl", "Luna"),
+            ("Girl Moon", "Luna"),
+            ("girl  moon", "Luna"),
+            ("Kuki", "Shinobu Kuki"),
+            ("kuki", "Shinobu Kuki"),
+        ):
+            with self.subTest(typed=typed):
+                out = self.solve("create_character_folder", typed)
+                self.assertNotIn("Resolved.", out[0])
+                self.assertIn(expected, out[0])
+                self.assertIn("alternate name", out[0])
+                self.assertFalse((Path("archive/Moon Saga") / typed.strip()).exists())
+                self.assertEqual(self.everything(), before)
 
     def test_resolve_new_franchise_folder_refuses_windows_reserved_and_dot(self):
         self._go_to("t3_p4")

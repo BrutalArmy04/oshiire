@@ -31,6 +31,7 @@ from shortname import (
     SERIES_ALIASES_PATH,
     ArchiveUnavailable,
     canonicalize_series,
+    find_character_alias_match,
     find_character_folder_match,
     folder_name_problem,
     franchise_folder_and_def,
@@ -39,7 +40,6 @@ from shortname import (
     make_archive_folder,
     remove_empty_folders,
     remove_franchise_alias,
-    reversed_name_variant,
     save_character_alias,
     save_layout,
     load_shortname_map,
@@ -740,25 +740,23 @@ def on_create_character_folder(folder_name_text):
         return _render_current(
             f"'{group}' is the group folder in {folder_name} -- use 'Route to {group}' instead."
         )
+    alias_target = find_character_alias_match(folder_name, franchise_def, final_name, layout)
+    if alias_target is not None:
+        return _render_current(
+            f"'{final_name}' is already an alternate name for '{alias_target}' in {folder_name}. "
+            f"Use 'map alias to selected character' instead of creating a second folder."
+        )
     existing, is_reversed = find_character_folder_match(
         franchise_def.get("characters", []), final_name
     )
-    if existing and not is_reversed:
+    if existing is not None:
+        if is_reversed:
+            return _render_current(
+                f"'{existing}' already exists in {folder_name} -- same name, reversed order. "
+                f"Use 'map alias to selected character' instead of creating a second folder."
+            )
         return _render_current(
             f"'{existing}' already exists in {folder_name}. "
-            f"Use 'map alias to selected character' instead of creating a second folder."
-        )
-
-    # A needs_folder flag already proves neither name order matched (archive.py's
-    # resolve_character tries the swap), so reversal can't rescue the lookup --
-    # but it CAN stop this click from creating "Kuki Shinobu/" next to an
-    # existing "Shinobu Kuki/". Creating a folder is the one irreversible half
-    # of this screen, so the near-duplicate gets refused, not merged.
-    swapped = reversed_name_variant(final_name)
-    existing_swapped, _ = lookup_ci(franchise_def.get("characters", []), swapped) if swapped else (None, None)
-    if existing_swapped:
-        return _render_current(
-            f"'{existing_swapped}' already exists in {folder_name} -- same name, reversed order. "
             f"Use 'map alias to selected character' instead of creating a second folder."
         )
 

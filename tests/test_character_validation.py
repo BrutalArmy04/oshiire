@@ -2,8 +2,9 @@
 that flags typed character names not resolving to a folder in the tagged
 franchise, with a difflib "did you mean" suggestion.
 
-The helper is a sibling of _character_alias_candidate and MUST agree with it on
-when a name is expected to resolve, so these tests pin the shared gating:
+The helper is a sibling of _character_alias_candidate. These tests pin its
+gating, which differs in one way: the Accept-time panel also opens for an empty
+nested roster without "fallback": "root".
 silent unless exactly one nested franchise with a non-empty roster and none of
 crossover/OC/known-series/same-series-group set; persistently-answered names
 (group-routed / dismissed) skipped; the verdict is shortname.resolve_character
