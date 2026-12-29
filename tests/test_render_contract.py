@@ -46,7 +46,7 @@ sys.path.insert(0, str(REPO / "src"))
 
 from review_sandbox import ReviewSandbox, build_sandbox, child_environ  # noqa: E402
 
-EXPECTED_OUTPUT_COUNT = 34
+EXPECTED_OUTPUT_COUNT = 37
 
 
 def _build_sandbox(tmp: Path) -> None:

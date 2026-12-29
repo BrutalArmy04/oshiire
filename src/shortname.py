@@ -632,6 +632,45 @@ def merge_character(franchise_folder: str, name: str, into: str, layout: dict,
 # ---------------------------------------------------------------------------
 
 _INVALID_FOLDER_CHARS = '/\\<>:"|?*'
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+def folder_name_problem(name: str) -> Optional[str]:
+    """Why `name` can't be a folder name on Windows/Drive, or None. Leading and
+    trailing spaces are trimmed; a trailing dot, forbidden path characters,
+    control characters, and Windows reserved device names are refused."""
+    stripped = (name or "").strip()
+    if not stripped:
+        return "Type a folder name first."
+    if any(ch in _INVALID_FOLDER_CHARS or ord(ch) < 32 for ch in stripped):
+        return (
+            f"{stripped!r} contains a character that a folder name can't hold "
+            f"(one of {_INVALID_FOLDER_CHARS})."
+        )
+    if stripped.endswith("."):
+        return f"{stripped!r} can't end with a dot."
+    if stripped.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        return f"{stripped!r} is a reserved Windows name and can't be used as a folder."
+    return None
+
+
+def find_character_folder_match(characters, name: str):
+    """Return (existing_folder, is_reversed) when `name` matches an existing
+    folder in `characters` directly or via reversed_name_variant, else
+    (None, False)."""
+    existing, _ = _lookup_character(characters, name)
+    if existing is not None:
+        return existing, False
+    swapped = reversed_name_variant(name)
+    if swapped:
+        existing_swapped, _ = _lookup_character(characters, swapped)
+        if existing_swapped is not None:
+            return existing_swapped, True
+    return None, False
 
 
 def _validate_new_series_folder(layout: dict, folder: str) -> str:
@@ -665,6 +704,10 @@ def _validate_new_series_folder(layout: dict, folder: str) -> str:
         )
     if stripped.endswith((".", " ")):
         raise ValueError(f"{stripped!r} can't end with a dot or a space.")
+    if stripped.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(
+            f"{stripped!r} is a reserved Windows name and can't be used as a folder."
+        )
 
     matched, _ = lookup_ci((layout or {}).get("franchises") or {}, stripped)
     if matched is not None:

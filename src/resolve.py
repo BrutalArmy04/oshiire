@@ -31,6 +31,8 @@ from shortname import (
     SERIES_ALIASES_PATH,
     ArchiveUnavailable,
     canonicalize_series,
+    find_character_folder_match,
+    folder_name_problem,
     franchise_folder_and_def,
     load_layout,
     lookup_ci,
@@ -664,6 +666,9 @@ def on_create_new_folder(new_name, style):
     new_name = (new_name or "").strip()
     if not new_name:
         return _render_current("Enter a folder name first.")
+    problem = folder_name_problem(new_name)
+    if problem:
+        return _render_current(problem)
     if style == "shortname":
         return _render_current("Pick 'flat' or 'nested', or use the shortname box below instead.")
     if new_name in layout.get("franchises", {}):
@@ -726,7 +731,23 @@ def on_create_character_folder(folder_name_text):
     if not folder_name:
         return _render_current("Franchise isn't resolved yet -- resolve its folder first.")
 
-    final_name = (folder_name_text or "").strip() or char_tag
+    final_name = (folder_name_text or "").strip() or (char_tag or "").strip()
+    problem = folder_name_problem(final_name)
+    if problem:
+        return _render_current(problem)
+    group = layout.get("group_subfolder", "Others_Group")
+    if group and final_name.casefold() == group.casefold():
+        return _render_current(
+            f"'{group}' is the group folder in {folder_name} -- use 'Route to {group}' instead."
+        )
+    existing, is_reversed = find_character_folder_match(
+        franchise_def.get("characters", []), final_name
+    )
+    if existing and not is_reversed:
+        return _render_current(
+            f"'{existing}' already exists in {folder_name}. "
+            f"Use 'map alias to selected character' instead of creating a second folder."
+        )
 
     # A needs_folder flag already proves neither name order matched (archive.py's
     # resolve_character tries the swap), so reversal can't rescue the lookup --

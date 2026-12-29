@@ -34,6 +34,7 @@ All notable changes to Oshiire are listed here. The format follows
 - Creating a series or character, or giving one its own folder, also creates the folder in your archive. If the archive can't be reached, Manage saves the setting and says the folder wasn't created; Resolve changes nothing.
 
 ### Added
+- Review's character-name panel now offers "Create folder in `<Franchise>`" (including for nested franchises with no character folders yet), creating the folder in your archive, adding the character to the franchise (and saving an alternate name if you change it), and reversing it on Undo — even after a restart — if the folder is still empty. Both Review and Resolve also refuse folder names Windows can't use (ending in a dot, or `CON`/`PRN`/`AUX`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`) and the franchise's group subfolder name.
 - Resolve lists images whose folder doesn't exist yet, with a "Create folder" button.
 - When Ingest finds nothing new, its result offers "Check my whole saved list".
 - "Check my whole saved list" on the Ingest page (`python src/ingest.py --full`) goes through the whole list instead of stopping at posts you already have. If an interruption before this version may have left gaps, run it once.

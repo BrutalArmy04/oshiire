@@ -17,7 +17,8 @@ class StalePageTest(SafetyCase):
         for name, args in (("skip", ()), ("reject", ()), ("reject_duplicate", ()), ("undo", ()),
                            ("accept", ("", "Sun Port", False, False, "none", False, False)),
                            ("code_confirm", ("X",)), ("map_prompt_confirm", ("once",)),
-                           ("character_alias_save", ("Luna",)), ("character_alias_skip", ()),
+                           ("character_alias_save", ("Luna",)), ("character_alias_create", ("Selene",)),
+                           ("character_alias_skip", ()),
                            ("character_alias_group_route", ()), ("character_alias_dismiss", ()),
                            ("review_skipped", ())):
             with self.subTest(button=name):

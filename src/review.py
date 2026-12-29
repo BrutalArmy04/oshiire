@@ -87,6 +87,8 @@ from shortname import (
     ArchiveUnavailable,
     canonicalize_series,
     create_series,
+    find_character_folder_match,
+    folder_name_problem,
     franchise_folder_and_def,
     is_alias_dismissed,
     is_group_routed,
@@ -102,6 +104,7 @@ from shortname import (
     promote_character,
     promote_series,
     remove_character_alias,
+    remove_empty_folders,
     remove_franchise_alias,
     remove_series_alias,
     remove_shortname_entry,
@@ -1330,7 +1333,10 @@ def _render_current(status=""):
             dup_action_btn: gr.update(visible=False),
             char_alias_group: gr.update(visible=False, elem_classes=[]),
             char_alias_md: "",
-            char_alias_dropdown: gr.update(choices=[], value=None),
+            char_alias_dropdown: gr.update(choices=[], value=None, elem_classes=[]),
+            char_alias_save_btn: gr.update(elem_classes=[]),
+            char_alias_new_folder_box: "",
+            char_alias_create_btn: gr.update(value="Create folder"),
         }
 
     header = _header_text(status)
@@ -1373,6 +1379,14 @@ def _render_current(status=""):
         oc_value = typed["is_oc"]
     code_open = pending.get("stage") == "code"
     map_open = pending.get("stage") == "subreddit"
+    alias_open = _alias_stage_open()
+    alias_choices = (pending.get("alias_choices") or []) if alias_open else []
+    alias_has_choices = bool(alias_choices)
+    alias_folder = pending.get("alias_folder", "") if alias_open else ""
+    alias_new_folder_text = (
+        pending.get("alias_new_folder", pending.get("alias_variant", ""))
+        if alias_open else ""
+    )
 
     # Hash/dims are normally already cached by the launch warm-up; this covers
     # an entry whose file appeared since (e.g. restored by Undo). Only write
@@ -1431,13 +1445,21 @@ def _render_current(status=""):
         wallpaper_hint_md: _wallpaper_hint(entry, suggested),
         dup_action_btn: dup_action,
         char_alias_group: gr.update(
-            visible=_alias_stage_open(),
-            elem_classes=["confirm-panel"] if _alias_stage_open() else [],
+            visible=alias_open,
+            elem_classes=["confirm-panel"] if alias_open else [],
         ),
         char_alias_md: _character_alias_prompt_md(pending_accept),
         char_alias_dropdown: gr.update(
-            choices=(pending_accept or {}).get("alias_choices", []) or [],
+            choices=alias_choices,
             value=None,
+            elem_classes=[] if alias_has_choices else ["page-hidden"],
+        ),
+        char_alias_save_btn: gr.update(
+            elem_classes=[] if alias_has_choices else ["page-hidden"],
+        ),
+        char_alias_new_folder_box: alias_new_folder_text,
+        char_alias_create_btn: gr.update(
+            value=f"Create folder in {alias_folder}" if alias_folder else "Create folder",
         ),
     }
 
@@ -2818,7 +2840,7 @@ def _character_alias_candidate(franchise_list, character_list, crossover=False,
     if franchise_def.get("style") != "nested":
         return None
     choices = sorted(franchise_def.get("characters", []) or [])
-    if not choices:
+    if not choices and franchise_def.get("fallback") == "root":
         return None
     for name in character_list:
         if is_group_routed(folder, name, layout) or is_alias_dismissed(folder, name, layout):
@@ -2951,18 +2973,25 @@ def _character_alias_prompt_md(pending):
         if root_fallback else
         f"archive.py will still flag it as needing a folder in **{folder}**"
     )
-    return (
-        f"**“{name}”** doesn't match any character folder in **{folder}**.\n\n"
-        f"**Save alternate name** — pick the folder below; this image and every "
-        f"future one tagged “{name}” files there.\n\n"
+    parts = [f"**“{name}”** doesn't match any character folder in **{folder}**."]
+    if pending.get("alias_choices"):
+        parts.append(
+            f"**Save alternate name** — pick the folder below; this image and every "
+            f"future one tagged “{name}” files there."
+        )
+    parts.extend([
+        f"**Create folder in {folder}** — creates **{folder}/<name>/** in the archive, "
+        f"adds it to **{folder}**, and files this image and future ones there (saving "
+        f"“{name}” as an alternate if you change the name).",
         f"**Always file to {group}** — “{name}” goes to "
-        f"**{folder}/{group}** from now on, without naming a character folder.\n\n"
+        f"**{folder}/{group}** from now on, without naming a character folder.",
         f"**Just file this image, don't save** — accepts this image and remembers "
-        f"nothing, so the next image tagged “{name}” asks again.\n\n"
+        f"nothing, so the next image tagged “{name}” asks again.",
         f"**Stop asking about this name** — retires this prompt for “{name}” in "
         f"**{folder}** and nothing more. It does *not* decide where the image "
-        f"files: {unfiled}."
-    )
+        f"files: {unfiled}.",
+    ])
+    return "\n\n".join(parts)
 
 
 def _character_alias_panel(characters, franchise, crossover, same_series_group,
@@ -3029,21 +3058,32 @@ def _finalize_accept(pending):
     The remembered answers and the entry are saved as a unit: if one save fails,
     the earlier ones are put back and the image stays, with what was typed.
     """
-    global pending_accept
+    global pending_accept, _panel_serial
     pending_accept = None
     parsed, post_id = pending["parsed"], pending["post_id"]
     entry = manifest[post_id]
     before, layout_before = dict(entry), copy.deepcopy(layout)
     backup = undolog.FileBackup([SUBREDDIT_MAP_PATH, Path(layout["shortname_file"]), LAYOUT_PATH])
+    made = []
     try:
+        if pending.get("alias_create_folder"):
+            made = make_archive_folder(archive_dir, pending["alias_create_folder"])
         edits = _save_answers(pending)
         _apply_parsed(entry, parsed)
         entry["status"] = "approved"
         save_manifest(manifest)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, ArchiveUnavailable) as exc:
         entry.clear()
         entry.update(before)
         resolve._roll_back(backup, layout_before)
+        remove_empty_folders(made)
+        if pending.get("stage"):
+            pending["alias_answer"] = None
+            pending["alias_create_folder"] = None
+            _panel_serial += 1
+            pending["serial"] = _panel_serial
+            pending_accept = pending
+            return _render_current(f"Not accepted, nothing was saved: {exc}")
         return _character_alias_panel(
             parsed["characters"], parsed["franchise"], parsed["crossover"],
             parsed["same_series_group"], parsed["wallpaper"],
@@ -3051,7 +3091,10 @@ def _finalize_accept(pending):
             status=f"Not accepted, nothing was saved: {exc}",
         )
 
-    saved = undo_history.push({"type": "accept", "key": post_id, "prior": parsed["prior"], "edits": edits})
+    step = {"type": "accept", "key": post_id, "prior": parsed["prior"], "edits": edits}
+    if made:
+        step["folders"] = [str(p) for p in made]
+    saved = undo_history.push(step)
     # Resume after the entry that was just accepted, which is not necessarily
     # "one past wherever the cursor happens to be" on the deferred path.
     _decided(post_id)
@@ -3129,6 +3172,7 @@ def _next_question(pending):
         if alias:
             stage = "character"
             pending["alias_folder"], pending["alias_variant"], pending["alias_choices"] = alias
+            pending["alias_new_folder"] = pending["alias_variant"]
 
     if stage is None:
         return _finalize_accept(pending)
@@ -3230,6 +3274,7 @@ def on_accept(character_text, franchise_text, crossover_value, same_series_group
         "parsed": parsed, "subreddit": entry.get("subreddit", ""),
         "post_id": queue[current_index], "index": current_index, "asked": set(),
         "code": None, "code_typed": "", "map_answer": None, "alias_answer": None,
+        "alias_create_folder": None,
     })
 
 
@@ -3290,6 +3335,12 @@ def on_character_alias_save(selected_character):
     pending = pending_accept
     if pending is None or pending.get("stage") != "character":
         return _render_current()
+    folder = pending["alias_folder"]
+    characters = ((layout.get("franchises") or {}).get(folder) or {}).get("characters") or []
+    if not pending.get("alias_choices") or not characters:
+        return _render_current(
+            f"{folder} has no character folders yet — create a folder or pick another option."
+        )
     selected = (selected_character or "").strip()
     if not selected:
         # Stay on the panel rather than silently falling through to "don't
@@ -3308,6 +3359,52 @@ def on_character_alias_save(selected_character):
         )
     return _commit_pending_accept(lambda: save_character_alias(
         pending["alias_folder"], pending["alias_variant"], selected, layout))
+
+
+@_on_page
+def on_character_alias_create(folder_name_text):
+    """Create <Franchise>/<name>/ in the archive, add the character to the
+    franchise, and finish the accept."""
+    pending = pending_accept
+    if pending is None or pending.get("stage") != "character":
+        return _render_current()
+    folder = pending["alias_folder"]
+    variant = pending["alias_variant"]
+    final_name = (folder_name_text or "").strip()
+    pending["alias_new_folder"] = final_name
+
+    problem = folder_name_problem(final_name)
+    if problem:
+        return _render_current(problem)
+
+    group = layout.get("group_subfolder", "Others_Group")
+    if group and final_name.casefold() == group.casefold():
+        return _render_current(
+            f"“{group}” is the group folder in {folder} — use “Always file to {group}” instead."
+        )
+
+    franchise_def = (layout.get("franchises") or {}).get(folder) or {}
+    existing, is_reversed = find_character_folder_match(
+        franchise_def.get("characters") or [], final_name
+    )
+    if existing is not None:
+        if is_reversed:
+            return _render_current(
+                f"“{existing}” already exists in {folder} (same name, reversed order) — "
+                f"pick “{existing}” under Save alternate name instead."
+            )
+        return _render_current(
+            f"“{existing}” already exists in {folder} — "
+            f"pick “{existing}” under Save alternate name instead."
+        )
+
+    def write_character():
+        promote_character(folder, final_name, layout)
+        if resolve_character(folder, layout["franchises"][folder], variant, layout) is None:
+            save_character_alias(folder, variant, final_name, layout)
+
+    pending["alias_create_folder"] = f"{folder}/{final_name}"
+    return _commit_pending_accept(write_character)
 
 
 @_on_page
@@ -3434,6 +3531,8 @@ def _undo_decision(step, entry):
         entry.update(before)
         resolve._roll_back(backup, layout_before)
         return f"Undo didn't work ({exc}). " + _move_back(moved, local_path, kept), ""
+    if "layout.json" not in left:
+        remove_empty_folders(step.get("folders") or [])
     # A character alias was learned as part of this accept -- unlearn it.
     # Mutate in place: layout is shared by reference with the helpers
     # that read it, so rebinding the global would leave them stale.
@@ -5162,6 +5261,11 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
                     with gr.Row():
                         char_alias_save_btn = gr.Button("Save alternate name", variant="primary")
                         char_alias_skip_btn = gr.Button("Just file this image, don't save")
+                    with gr.Row():
+                        char_alias_new_folder_box = gr.Textbox(
+                            label="New folder name", max_lines=1, elem_classes=["nospell"],
+                        )
+                        char_alias_create_btn = gr.Button("Create folder", variant="primary")
                     # The two persistent answers. Static like the pair above --
                     # deliberately NOT in `outputs`: the panel's visibility is
                     # carried by char_alias_group, and adding a component to
@@ -5199,6 +5303,9 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
         char_alias_group,
         char_alias_md,
         char_alias_dropdown,
+        char_alias_save_btn,
+        char_alias_new_folder_box,
+        char_alias_create_btn,
         page_box,
         end_row,
         review_skipped_btn,
@@ -5220,6 +5327,7 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
     code_confirm_btn.click(fn=on_code_confirm, inputs=[code_box, page_box], outputs=outputs)
     map_prompt_confirm_btn.click(fn=on_map_prompt_confirm, inputs=[map_prompt_radio, page_box], outputs=outputs)
     char_alias_save_btn.click(fn=on_character_alias_save, inputs=[char_alias_dropdown, page_box], outputs=outputs)
+    char_alias_create_btn.click(fn=on_character_alias_create, inputs=[char_alias_new_folder_box, page_box], outputs=outputs)
     char_alias_skip_btn.click(fn=on_character_alias_skip, inputs=[page_box], outputs=outputs)
     char_alias_group_route_btn.click(fn=on_character_alias_group_route, inputs=[page_box], outputs=outputs)
     char_alias_dismiss_btn.click(fn=on_character_alias_dismiss, inputs=[page_box], outputs=outputs)
