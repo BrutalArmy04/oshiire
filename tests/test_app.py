@@ -12,6 +12,7 @@ only check that main() bails out before stdio when the lock is already held.)
 import contextlib
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -674,8 +675,23 @@ class StopAndRestartTest(unittest.TestCase):
     def _quiet(self):
         return contextlib.redirect_stdout(io.StringIO())
 
+    def test_no_pid_found_and_lock_free_starts_a_fresh_copy(self):
+        # The first copy closed by itself between the click and the scan.
+        handle = mock.Mock()
+        order = []
+        handle.close.side_effect = lambda: order.append("release")
+        with mock.patch.object(app, "_find_holder_pid", return_value=None), \
+             mock.patch.object(app, "acquire_single_instance", return_value=handle), \
+             mock.patch.object(app, "_terminate_pid") as kill, \
+             mock.patch.object(app, "_spawn_fresh_app",
+                               side_effect=lambda: order.append("spawn")), self._quiet():
+            self.assertTrue(app._stop_and_restart(None))
+        kill.assert_not_called()
+        self.assertEqual(order, ["release", "spawn"])
+
     def test_no_pid_found_spawns_nothing(self):
         with mock.patch.object(app, "_find_holder_pid", return_value=None), \
+             mock.patch.object(app, "acquire_single_instance", return_value=None), \
              mock.patch.object(app, "_terminate_pid") as kill, \
              mock.patch.object(app, "_spawn_fresh_app") as spawn, self._quiet():
             self.assertFalse(app._stop_and_restart(None))
@@ -1315,6 +1331,60 @@ class SlowStartSecondLaunchTest(unittest.TestCase):
             res, _ = self._run_with_fake_webview("browser", driver_stop)
         self.assertEqual(res, ("stop", None))
         self.assertEqual(opened, [])
+
+    @staticmethod
+    def _click_stop(win, html):
+        """What the page's own script does on "Stop it and start fresh"."""
+        page = re.search(r"set_confirm_open\(true, (\d+)\)", html)
+        win.js_api.set_confirm_open(True, int(page.group(1)))
+
+    def test_confirm_flag_ignores_a_click_from_the_page_being_replaced(self):
+        """The click lands on the old page while load_html is swapping it, or its call
+        arrives just after. The page now shown has its confirmation hidden, so the flag
+        must stay False; a click on the new page itself still sets it."""
+        for late in (False, True):
+            with self.subTest(late=late):
+                port_box = [None]
+                flags = []
+                free = []
+                swapped = threading.Event()
+
+                def try_cond(win):
+                    if win.js_api.cond.acquire(blocking=False):
+                        win.js_api.cond.release()
+                        free.append(True)
+                    else:
+                        free.append(False)
+
+                def on_load_html(win, html):
+                    probe = threading.Thread(target=try_cond, args=(win,))
+                    probe.start()
+                    probe.join()
+                    if "still starting" not in html and not late:
+                        self._click_stop(win, win.htmls[-2])
+                        flags.append(win.js_api.confirm_open)
+                    if "still starting" not in html:
+                        swapped.set()
+
+                def driver(win):
+                    self.assertTrue(win.html_event.wait(timeout=2.0))
+                    port_box[0] = 7867
+                    self.assertTrue(swapped.wait(timeout=2.0))
+                    if late:
+                        self._click_stop(win, win.htmls[-2])
+                        flags.append(win.js_api.confirm_open)
+                    self._click_stop(win, win.htmls[-1])
+                    self.assertTrue(win.js_api.confirm_open)
+                    win.js_api.open_it()
+
+                with mock.patch.object(app, "read_recorded_port", side_effect=lambda: port_box[0]), \
+                     mock.patch.object(app, "_discover_oshiire_port", return_value=None), \
+                     mock.patch.object(app, "acquire_single_instance", return_value=None):
+                    result, _ = self._run_with_fake_webview(
+                        "native", driver, on_load_html=on_load_html)
+                self.assertEqual(flags, [False])
+                self.assertEqual(free, [True, True])  # never held across load_html
+                self.assertEqual(result, ("open", 7867))
 
     def test_closing_window_while_port_appears_never_deadlocks_or_opens_tab(self):
         """Refinement #2: window callbacks (closing/closed) re-enter api.mark_closed;

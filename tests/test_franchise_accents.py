@@ -394,5 +394,102 @@ class ResolveAndReviewAccentIntegrationTest(unittest.TestCase):
         self.assertIn("Pokémon", out[0])
 
 
+class ResolveNewFolderReachesTagTest(unittest.TestCase):
+    """Resolve's "create new folder" must leave the tag routing to that folder, even
+    when a "no folder yet" (null) alias stands in the way, and one Undo reverses it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = Path(tempfile.mkdtemp(prefix="accents-newfolder-"))
+        (cls._tmp / "data").mkdir()
+        (cls._tmp / "archive").mkdir()
+        cls._write({}, "Pokemon", {})
+        shutil.copy(REPO / "examples" / "subreddit_map.example.json", cls._tmp / "subreddit_map.json")
+        cls._sandbox = ReviewSandbox(cls._tmp)
+        cls.resolve = cls._sandbox.activate().resolve
+        cls.resolve.archive_dir = cls._tmp / "archive"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._sandbox.deactivate()
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    @classmethod
+    def _write(cls, franchise_aliases, tag, series_aliases):
+        layout = _base_layout(franchises={"Azur Lane": {"style": "flat"}},
+                              franchise_aliases=franchise_aliases,
+                              shortname_file="known_series_names.txt")
+        (cls._tmp / "layout.json").write_text(json.dumps(layout, indent=2), encoding="utf-8")
+        (cls._tmp / "known_series_names.txt").write_text("", encoding="utf-8")
+        (cls._tmp / "data" / "series_aliases.json").write_text(
+            json.dumps({"aliases": series_aliases}), encoding="utf-8")
+        (cls._tmp / "staging").mkdir(exist_ok=True)
+        img = cls._tmp / "staging" / "t3_1.png"
+        Image.new("RGB", (8, 8)).save(img)
+        (cls._tmp / "manifest.json").write_text(json.dumps({"t3_1": {
+            "post_id": "t3_1", "title": "Pic", "subreddit": "S",
+            "permalink": "https://reddit.com/r/S/comments/1/", "local_path": str(img),
+            "fetched_at": "2026-01-01T00:00:00+00:00", "status": "approved",
+            "franchise": [tag], "character_guess": [], "crossover": False}}), encoding="utf-8")
+
+    def _check(self, tag, folder, aliases, expected_aliases, series_aliases=None):
+        resolve = self.resolve
+        self._write(aliases, tag, series_aliases or {})
+        resolve.reload_state()
+        before = json.loads((self._tmp / "layout.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(resolve.rows), 1)
+
+        resolve.on_create_new_folder(folder, "flat", resolve.page_token())
+        saved = json.loads((self._tmp / "layout.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["franchise_aliases"], expected_aliases)
+        route = archive.route_entry(resolve.manifest["t3_1"], saved, [], resolve.series_aliases)
+        self.assertEqual((route.action, route.dest_dir), ("move", folder))
+        self.assertEqual(resolve.rows, [])
+        self.assertTrue((self._tmp / "archive" / folder).is_dir())
+
+        resolve.on_undo(resolve.page_token())
+        self.assertEqual(json.loads((self._tmp / "layout.json").read_text(encoding="utf-8")), before)
+        self.assertEqual(resolve.layout, before)
+        self.assertEqual(len(resolve.rows), 1)
+        self.assertFalse((self._tmp / "archive" / folder).exists())
+
+    def test_null_alias_is_replaced_when_the_folder_name_matches_the_tag(self):
+        for tag, folder in (("Pokemon", "Pokémon"), ("pokemon", "Pokemon"),
+                            ("Nikke", "NIKKE!"), ("Pokemon", "Pokemon")):
+            with self.subTest(tag=tag, folder=folder):
+                self._check(tag, folder, {"Azure Lane": "Azur Lane", tag: None},
+                            {"Azure Lane": "Azur Lane", tag: folder})
+
+    def test_no_alias_is_added_when_the_tag_already_reaches_the_folder(self):
+        self._check("Pokemon", "Pokémon", {}, {})
+
+    def test_null_alias_behind_a_series_alias_is_replaced(self):
+        self._check("PKMN", "Pokémon", {"Pokemon": None}, {"Pokemon": "Pokémon"},
+                    series_aliases={"PKMN": "Pokemon"})
+
+    def test_different_folder_name_still_gets_an_alias(self):
+        self._check("Pokemon", "Pocket Monsters", {}, {"Pokemon": "Pocket Monsters"})
+
+
+class NormalizingCacheTest(unittest.TestCase):
+    """A lookup that matches nothing compares every configured name twice, so each
+    string's normalized form is worked out once and kept, up to a limit."""
+
+    def test_repeat_lookups_do_not_normalize_again(self):
+        table = {f"Cache Séries {i}": i for i in range(50)}
+        sn.lookup_ci(table, "no such cached séries")
+        with mock.patch.object(sn, "unicodedata") as counted:
+            self.assertEqual(sn.lookup_ci(table, "no such cached séries"), (None, None))
+        self.assertEqual(counted.mock_calls, [])
+
+    def test_caches_are_bounded_and_accept_none(self):
+        for helper in (sn.strip_latin_accents, sn._normalize_series_name,
+                       sn._normalize_series_name_folded):
+            with self.subTest(helper=helper.__name__):
+                self.assertIsNotNone(helper.cache_info().maxsize)
+                self.assertEqual(helper(None), "")
+                self.assertEqual(helper(""), "")
+
+
 if __name__ == "__main__":
     unittest.main()

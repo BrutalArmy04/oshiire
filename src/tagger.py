@@ -182,7 +182,8 @@ def _load_layout(path: Path = LAYOUT_PATH) -> dict:
 
 
 def _build_known_franchise_index(sub_map: dict, layout: dict) -> dict:
-    """Lowercased franchise/alias string -> canonical spelling. Sourced from
+    """Configured franchise/alias spelling -> the same spelling, looked up with
+    lookup_ci. Sourced from
     subreddit_map.json's franchise values plus layout.json's `franchises`
     keys and `franchise_aliases` keys. Used only to recognize a parenthetical
     as a franchise candidate (see extract_parenthetical_franchise) -- never a

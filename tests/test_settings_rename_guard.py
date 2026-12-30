@@ -367,6 +367,90 @@ class SettingsRenameGuardTest(unittest.TestCase):
                          "a respelling in new mode must not add a second key")
         self.assertIn("already exists", render[review.fa_status_md])
 
+    # -- update: a respelling (case, accents, punctuation) of the picked entry -
+
+    def _set_tables(self, names):
+        """The same names, valued one, two, ..., in all three series-named stores."""
+        review = self.review
+        aliases = {name: f"Value {i}" for i, name in enumerate(names)}
+        review.layout["franchise_aliases"] = dict(aliases)
+        Path("layout.json").write_text(json.dumps(review.layout), encoding="utf-8")
+        Path("data/series_aliases.json").write_text(
+            json.dumps({"aliases": aliases}), encoding="utf-8")
+        Path("known_series_names.txt").write_text(
+            "# note\n" + "".join(f"C{i} = {name}\n" for i, name in enumerate(names)),
+            encoding="utf-8")
+
+    def _respell(self, selected, typed, at):
+        """Save `typed` over the picked `selected` in all three panels, value unchanged.
+        Returns what each now holds, as {panel: [(name, value), ...]}, and the statuses."""
+        review = self.review
+        renders = [
+            self._call(review.on_fa_save, typed, f"Value {at}", False, selected, "Save changes"),
+            self._call(review.on_sa_save, typed, f"Value {at}", selected, "Save changes"),
+            self._call(review.on_sn_save, f"C{at}", typed, selected, "Save changes"),
+        ]
+        statuses = [renders[0][review.fa_status_md], renders[1][review.sa_status_md],
+                    renders[2][review.sn_status_md]]
+        saved = json.loads(Path("layout.json").read_text(encoding="utf-8"))["franchise_aliases"]
+        return {
+            "franchise": list(saved.items()),
+            "series": sorted(review.load_series_aliases().items()),
+            "shortname": [(full, f"Value {code[1:]}") for code, full in review._sn_entries()],
+        }, statuses
+
+    def test_respelling_the_picked_entry_saves_the_new_spelling(self):
+        for old, new in (("Pokemon", "Pokémon"), ("Pokémon", "Pokemon"),
+                         ("pokemon", "Pokemon"), ("Pokemon", "Pokemon!")):
+            with self.subTest(old=old, new=new):
+                self._set_tables(["Azure Lane", old, "Zelda"])
+                tables, statuses = self._respell(old, new, 1)
+                expected = [("Azure Lane", "Value 0"), (new, "Value 1"), ("Zelda", "Value 2")]
+                for panel, rows in tables.items():
+                    self.assertEqual(rows, expected, panel)
+                for status in statuses:
+                    self.assertIn(new, status)
+                    self.assertIn("✅", status)
+
+    def test_respelling_leaves_a_sibling_spelling_alone(self):
+        for names, old, new in ((["Pokémon", "Pokemon"], "Pokemon", "POKEMON"),
+                                (["Pokémon", "Pokemon"], "Pokémon", "POKÉMON"),
+                                (["Pokemon", "pokemon"], "pokemon", "POKEMON")):
+            with self.subTest(names=names, new=new):
+                self._set_tables(names)
+                at = names.index(old)
+                tables, _ = self._respell(old, new, at)
+                expected = [(new if name == old else name, f"Value {i}")
+                            for i, name in enumerate(names)]
+                for panel, rows in tables.items():
+                    self.assertEqual(sorted(rows), sorted(expected), panel)
+
+    def test_respelling_onto_a_sibling_is_refused(self):
+        names = ["Pokemon", "pokemon"]
+        self._set_tables(names)
+        tables, statuses = self._respell("pokemon", "Pokemon", 1)
+        for panel, rows in tables.items():
+            self.assertEqual(rows, [("Pokemon", "Value 0"), ("pokemon", "Value 1")], panel)
+        for status in statuses:
+            self.assertIn("Nothing saved", status)
+
+    def test_a_shortname_cannot_take_its_sibling_spellings_code(self):
+        self._set_tables(["Pokémon", "Pokemon"])
+        before = Path("known_series_names.txt").read_bytes()
+        render = self._call(self.review.on_sn_save, "C0", "Pokemón", "Pokemon", "Save changes")
+        self.assertIn("already used", render[self.review.sn_status_md])
+        self.assertEqual(Path("known_series_names.txt").read_bytes(), before)
+
+    def test_saves_made_elsewhere_keep_the_configured_spelling(self):
+        review = self.review
+        self._set_tables(["Pokémon"])
+        review.save_franchise_alias("Pokemon", "Other", review.layout)
+        review.save_series_alias("Pokemon", "Other")
+        review.save_shortname_entry(Path("known_series_names.txt"), "PK", "Pokemon")
+        self.assertEqual(review.layout["franchise_aliases"], {"Pokémon": "Other"})
+        self.assertEqual(review.load_series_aliases(), {"Pokémon": "Other"})
+        self.assertEqual(review._sn_entries(), [("PK", "Pokémon")])
+
     # -- Delete button label/interactivity straight from _render -------------
 
     def test_delete_button_tracks_the_selection(self):

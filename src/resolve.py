@@ -35,6 +35,7 @@ from shortname import (
     find_character_folder_match,
     folder_name_problem,
     franchise_folder_and_def,
+    franchise_lookup_name,
     load_layout,
     lookup_ci,
     make_archive_folder,
@@ -683,8 +684,9 @@ def on_create_new_folder(new_name, style):
         if style == "nested":
             franchise_def["characters"] = []
         layout.setdefault("franchises", {})[new_name] = franchise_def
-        if tag and not same_series_name(tag, new_name):
-            save_franchise_alias(tag, new_name, layout)
+        if tag and franchise_folder_and_def(tag, layout, series_aliases)[0] != new_name:
+            # Something else, such as a "no folder yet" alias, is read before the new folder.
+            save_franchise_alias(franchise_lookup_name(tag, layout, series_aliases), new_name, layout)
         else:
             save_layout(layout)
 

@@ -220,7 +220,8 @@ def auth_message(exc, username):
 
 
 def fetch_page(url, cookie=None):
-    """GET one listing page. Returns (rows, next_url) -- next_url None on the last.
+    """GET one listing page. Returns (rows, next_url, listed) -- next_url None on the last,
+    listed the number of non-promoted items, comments included.
 
     `cookie` is for the setup window's Test button (a value not saved yet);
     everything else lets build_headers read REDDIT_SESSION_COOKIE.

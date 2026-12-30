@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import unicodedata
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -110,14 +111,26 @@ def canonicalize_series(name: str, aliases: Optional[dict]) -> str:
     return canonical if matched is not None else name
 
 
-def save_series_alias(variant: str, canonical: str, path: Path = SERIES_ALIASES_PATH) -> dict:
+def _respell_key(table: dict, old: str, new: str) -> None:
+    """Rename the key spelled exactly `old` to `new`, in place, keeping its value
+    and position. Every other key is left alone."""
+    items = [(new if key == old else key, value) for key, value in table.items()]
+    table.clear()
+    table.update(items)
+
+
+def save_series_alias(variant: str, canonical: str, path: Path = SERIES_ALIASES_PATH,
+                      respell: Optional[str] = None) -> dict:
     """Records variant -> canonical and returns the updated map. Resolves
     `canonical` through the existing aliases first, so pointing a new variant
     at something that is itself an alias stores the real canonical instead of
     building a chain."""
     aliases = load_series_aliases(path)
     resolved = canonicalize_series(canonical, aliases)
-    existing_key, _ = lookup_ci(aliases, variant)
+    # `respell` (Settings only) is the stored key that takes `variant` as its new spelling.
+    if respell in aliases:
+        _respell_key(aliases, respell, variant.strip())
+    existing_key, _ = lookup_ci(aliases, variant.strip())
     stored_key = existing_key if existing_key is not None else variant.strip()
     aliases[stored_key] = resolved.strip()
     save_series_aliases(aliases, path)
@@ -131,15 +144,15 @@ def remove_series_alias(variant: str, path: Path = SERIES_ALIASES_PATH) -> dict:
     target silently re-points every future tag of that name, and until now
     nothing but hand-editing the file could take it back.
 
-    The key is matched through _normalize_series_name -- the same rule
-    canonicalize_series uses to FIND an alias -- so a variant is removed by the
-    name that resolves it, not by the exact casing it happens to be stored
+    The key is matched the way canonicalize_series FINDS an alias -- an exact
+    _normalize_series_name match first, then one without Latin accents -- so a
+    variant is removed by the name that resolves it, not by the exact casing it happens to be stored
     under. Anything canonicalize_series would honour, this can retract; a
     caller reading a name off a UI label can never miss the key it can see.
 
     A variant that isn't there is a clean no-op: the file is not rewritten at
     all, so removing an already-absent alias can't touch its mtime or reorder
-    anything. Removes every key that normalizes to `variant`, not just the
+    anything. Removes every key that matches `variant` at that step, not just the
     first -- a file hand-edited to hold two casings of one name would otherwise
     keep resolving through the survivor."""
     aliases = load_series_aliases(path)
@@ -249,14 +262,17 @@ def remove_character_alias(folder_name: str, variant: str, layout: dict,
     return layout
 
 
-def save_franchise_alias(variant, folder, layout, path=LAYOUT_PATH):
+def save_franchise_alias(variant, folder, layout, path=LAYOUT_PATH, respell=None):
     """Records a franchise alias (variant -> folder) and returns the updated
     layout. The franchise-level twin of save_character_alias, but FLAT.
     `folder` may be None, which writes JSON null -- the deliberate SHAPE meaning
     "franchise is known but has no folder yet" (archive.py reads null that way).
     A real folder name is stored stripped. Atomic via save_layout."""
     table = layout.setdefault("franchise_aliases", {})
-    existing_key, _ = lookup_ci(table, variant)
+    # `respell` (Settings only) is the stored key that takes `variant` as its new spelling.
+    if respell in table:
+        _respell_key(table, respell, variant.strip())
+    existing_key, _ = lookup_ci(table, variant.strip())
     stored_key = existing_key if existing_key is not None else variant.strip()
     table[stored_key] = folder.strip() if folder else None
     save_layout(layout, path)
@@ -265,9 +281,10 @@ def save_franchise_alias(variant, folder, layout, path=LAYOUT_PATH):
 
 def remove_franchise_alias(variant, layout, path=LAYOUT_PATH):
     """Deletes the franchise alias for `variant`; franchise-level twin of
-    remove_series_alias. Key matched through _normalize_series_name -- the same
-    rule lookup_ci/resolve_franchise use to FIND it -- so it's removed by any
-    spelling that resolves it. Removes every key that normalizes to `variant`.
+    remove_series_alias. Key matched the way lookup_ci/resolve_franchise FIND
+    it -- an exact _normalize_series_name match first, then one without Latin
+    accents -- so it's removed by any spelling that resolves it. Removes every
+    key that matches `variant` at that step.
     Absent key or missing table: clean no-op, file not rewritten. Emptied table
     pruned."""
     table = (layout or {}).get("franchise_aliases")
@@ -716,7 +733,8 @@ def _validate_new_series_folder(layout: dict, folder: str) -> str:
       - the first path segment of any `special_folders` value: "Others",
         "Crossover", "Wallpaper" and friends are reserved routing roots, and a
         franchise sharing that name would collide with a special route;
-      - a `franchise_aliases` key (matched via _normalize_series_name) whose
+      - a `franchise_aliases` key (matched via lookup_ci: an exact
+        _normalize_series_name match first, then one without Latin accents) whose
         value is anything OTHER than this same folder, INCLUDING an explicit
         null: resolve_franchise consults franchise_aliases BEFORE franchises, so
         such an alias would intercept the tag and send it elsewhere (or, for
@@ -861,8 +879,8 @@ def _apply_series_promotion(layout: dict, code: str, full_name: str,
             continue
 
         canonical = canonicalize_series(tag, series_aliases)
-        # lookup_ci reads franchise_aliases with _normalize_series_name, the
-        # same rule resolve_franchise uses -- so this finds exactly the alias
+        # lookup_ci matches franchise_aliases the same way resolve_franchise does
+        # (exact first, then without Latin accents) -- so this finds the alias
         # that would intercept the tag.
         existing_key, existing_val = lookup_ci(
             (layout or {}).get("franchise_aliases") or {}, canonical
@@ -937,6 +955,21 @@ def _resolve_franchise_in_layout(name: str, layout: dict):
     return None, "unmapped"
 
 
+def franchise_lookup_name(tag_name: str, layout: dict, series_aliases: Optional[dict] = None) -> str:
+    """The name routing looks up in layout.json for `tag_name`: the tag itself, or
+    the canonical name a series alias gives it. An exact series alias comes first,
+    then the tag as layout.json spells it, then a series alias without accents. A
+    franchise alias only takes effect when it is saved under this name."""
+    sa_key, sa_val = _lookup_ci_exact(series_aliases or {}, tag_name)
+    if sa_key is not None:
+        return sa_val
+    for table in (layout.get("franchise_aliases", {}), layout.get("franchises", {})):
+        if _lookup_ci_exact(table, tag_name)[0] is not None:
+            return tag_name
+    sa_key, sa_val = _lookup_ci_folded(series_aliases or {}, tag_name)
+    return sa_val if sa_key is not None else tag_name
+
+
 def resolve_franchise(tag_name: str, layout: dict, series_aliases: Optional[dict] = None):
     """Returns (folder_name_or_None, status) where status is one of
     "aliased", "identity", "unmapped". A None folder_name with status
@@ -948,30 +981,15 @@ def resolve_franchise(tag_name: str, layout: dict, series_aliases: Optional[dict
     never flag an entry whose franchise is already configured."""
     if not tag_name:
         return None, "unmapped"
-    aliases = layout.get("franchise_aliases", {})
-    franchises = layout.get("franchises", {})
-
-    sa_key, sa_val = _lookup_ci_exact(series_aliases or {}, tag_name)
-    if sa_key is not None:
-        return _resolve_franchise_in_layout(sa_val, layout)
-
-    matched, folder = _lookup_ci_exact(aliases, tag_name)
-    if matched is not None:
-        return folder, "aliased"
-    matched, _ = _lookup_ci_exact(franchises, tag_name)
-    if matched is not None:
-        return matched, "identity"
-
-    sa_key, sa_val = _lookup_ci_folded(series_aliases or {}, tag_name)
-    resolved_tag = sa_val if sa_key is not None else tag_name
-    return _resolve_franchise_in_layout(resolved_tag, layout)
+    return _resolve_franchise_in_layout(
+        franchise_lookup_name(tag_name, layout, series_aliases), layout)
 
 
 def _lookup_character(table, name: str):
     """lookup_ci for CHARACTER names: compares on normalize_name_key.
 
     lookup_ci uses the SERIES normalizer, which only casefolds and strips
-    trailing punctuation -- so "Hutao" never matched a "Hu Tao" folder and every
+    trailing punctuation (and, when nothing matches exactly, Latin accents) -- so "Hutao" never matched a "Hu Tao" folder and every
     spacing variant had to be recorded as its own alias. Character names are
     routinely typed both ways (family-name-only, no spaces, hyphenated), so they
     get the stricter key that drops all non-alphanumerics. Returns the
@@ -1114,6 +1132,11 @@ def dedupe_names(names) -> list:
     return result
 
 
+# Lookups normalize every configured name on each call, so the results are kept.
+_NORMALIZE_CACHE_SIZE = 4096
+
+
+@lru_cache(maxsize=_NORMALIZE_CACHE_SIZE)
 def strip_latin_accents(text: str) -> str:
     """Remove combining accents from Latin letters only, leaving Japanese and
     other scripts unchanged."""
@@ -1218,6 +1241,7 @@ def load_shortname_map(layout: dict) -> list:
     return list(_parse_shortname_lines(shortname_path.read_text(encoding="utf-8")))
 
 
+@lru_cache(maxsize=_NORMALIZE_CACHE_SIZE)
 def _normalize_series_name(name: str) -> str:
     """Casefold and strip trailing !/./whitespace so trivially-equivalent
     series names ("Bocchi the rock!" vs "Bocchi the Rock") compare equal.
@@ -1226,12 +1250,13 @@ def _normalize_series_name(name: str) -> str:
     return re.sub(r"[!.\s]+$", "", (name or "").strip()).casefold()
 
 
+@lru_cache(maxsize=_NORMALIZE_CACHE_SIZE)
 def _normalize_series_name_folded(name: str) -> str:
     return strip_latin_accents(_normalize_series_name(name))
 
 
 def same_series_name(a: str, b: str) -> bool:
-    """True when two series names differ only in casing/trailing punctuation.
+    """True when two series names differ only in casing/trailing punctuation/Latin accents.
     The public form of the module's comparison rule, so callers never have to
     reach for _normalize_series_name or roll their own .lower()."""
     return _normalize_series_name_folded(a) == _normalize_series_name_folded(b)
@@ -1254,9 +1279,9 @@ def match_shortname(tag_name: str, shortname_entries: list, aliases: Optional[di
     """Matches a franchise tag against the shortname file's code AND full_name
     columns, case-insensitively, including a tag that's a leading token of a
     longer full_name (e.g. "NIKKE" vs "NIKKE The Goddess of Victory"). Both
-    columns are compared via _normalize_series_name, so casing and trailing
-    punctuation never decide a match ("bocchi the rock!" matches "Bocchi the
-    Rock"). When `aliases` is given, the tag is canonicalized through the
+    columns are compared via _normalize_series_name first, then without Latin
+    accents, so casing, trailing punctuation and Latin accents never decide a
+    match ("bocchi the rock!" matches "Bocchi the Rock"). When `aliases` is given, the tag is canonicalized through the
     series-alias store first, so a recorded variant name resolves to its
     canonical series. Only reached in route_entry after layout.json resolution
     has already failed, so a false positive here can only affect shortname-
@@ -1364,18 +1389,26 @@ def verify_shortname_entry(shortname_path: Path, code: str, full_name: str) -> b
     return False
 
 
-def save_shortname_entry(shortname_path: Path, code: str, full_name: str) -> None:
+def save_shortname_entry(shortname_path: Path, code: str, full_name: str,
+                         respell: Optional[str] = None) -> None:
     """Atomic, line-based write that preserves comments/blank lines/other
     entries -- does not round-trip through load_shortname_map's list, which
     discards exactly that formatting. Replaces an existing entry for the same
     full_name in place, else appends a new line. Name comparison goes through
-    _normalize_series_name -- the same rule the readers use -- so a name
-    differing only in casing or trailing punctuation updates the existing row
+    _normalize_series_name first, then without Latin accents -- the same rule
+    the readers use -- so a name differing only in casing, trailing punctuation
+    or Latin accents updates the existing row
     instead of appending a near-duplicate under a second code."""
     if not (code or "").strip():
         raise ValueError(f"The shortname code for {full_name!r} is blank.")
     lines = shortname_path.read_text(encoding="utf-8").splitlines() if shortname_path.exists() else []
     indices, exact = _matching_shortname_indices(lines, full_name)
+    if respell is not None:
+        # Settings only: the entry spelled exactly `respell` takes the new spelling.
+        own = [i for i, line in enumerate(lines)
+               if (_parse_shortname_line(line) or (None, None))[1] == respell]
+        if own:
+            indices, exact = own, True
     if indices:
         i = indices[0]
         if exact:
@@ -1402,7 +1435,8 @@ def remove_shortname_entry(shortname_path: Path, full_name: str) -> None:
     through load_shortname_map's (code, full_name) list would discard exactly
     that formatting -- the file is hand-maintained.
 
-    Matched on _normalize_series_name(full_name), the same rule
+    Matched on _normalize_series_name(full_name) first, then without Latin
+    accents, the same rule
     save_shortname_entry uses to decide it is UPDATING a row rather than
     appending one, so anything that would have been overwritten in place can be
     removed. Removes every matching line, not just the first, since a

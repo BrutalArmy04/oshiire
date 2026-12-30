@@ -45,9 +45,11 @@ from instance import (
 # really runs THIS repo's app.py -- we never stop a process by image name alone.
 APP_PY = (datahome.CODE_DIR / "app.py").resolve()
 
-# Second-launch port poll: a quiet quick poll first, then up to the full timeout
-# behind a "Starting…" window. Ports to probe when none was recorded (the
-# instance may predate the PID/port record): 7860 plus the next few.
+# Second-launch port poll: a quiet quick poll first, then a "Starting…" window up
+# to about 30 seconds in all, then "still starting" with a Stop button, waiting
+# until a port appears or the first copy closes. Ports to probe
+# when none was recorded (the instance may predate the PID/port record): 7860
+# plus the next few.
 _QUICK_POLL_S = 2.0
 _PORT_POLL_S = 30.0
 _POLL_INTERVAL_S = 0.5
@@ -215,24 +217,29 @@ _STARTING_HTML = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <body><div class="title">Starting…</div>
 <div class="note">Oshiire is already running — reconnecting.</div></body></html>"""
 
+# __PAGE__ is the number of the page the script is on (_AlreadyRunningApi.page).
 _CONFIRM_SCRIPT = """\
   <script>
     function showConfirm(){
       document.getElementById('confirm').hidden=false;
       if (window.pywebview && pywebview.api && pywebview.api.set_confirm_open) {
-        pywebview.api.set_confirm_open(true);
+        pywebview.api.set_confirm_open(true, __PAGE__);
       }
     }
     function hideConfirm(){
       document.getElementById('confirm').hidden=true;
       if (window.pywebview && pywebview.api && pywebview.api.set_confirm_open) {
-        pywebview.api.set_confirm_open(false);
+        pywebview.api.set_confirm_open(false, __PAGE__);
       }
     }
   </script>"""
 
 
-def _still_starting_html() -> str:
+def _confirm_script(page: int) -> str:
+    return _CONFIRM_SCRIPT.replace("__PAGE__", str(int(page)))
+
+
+def _still_starting_html(page: int = 0) -> str:
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Oshiire</title><style>{_ALREADY_RUNNING_CSS}</style></head>
@@ -250,7 +257,7 @@ def _still_starting_html() -> str:
       <button class="secondary" onclick="hideConfirm()">Cancel</button>
     </div>
   </div>
-{_CONFIRM_SCRIPT}
+{_confirm_script(page)}
 </body></html>"""
 
 
@@ -267,7 +274,7 @@ def _exited_before_ready_html() -> str:
 </body></html>"""
 
 
-def _already_running_html(can_open: bool) -> str:
+def _already_running_html(can_open: bool, page: int = 0) -> str:
     """The window body: a title, an 'Open it' button (disabled with a note when
     no running port could be found), a 'Stop it and start fresh' button that
     reveals a job warning + Stop/Cancel confirm."""
@@ -297,7 +304,7 @@ def _already_running_html(can_open: bool) -> str:
       <button class="secondary" onclick="hideConfirm()">Cancel</button>
     </div>
   </div>
-{_CONFIRM_SCRIPT}
+{_confirm_script(page)}
 </body></html>"""
 
 
@@ -311,6 +318,7 @@ class _AlreadyRunningApi:
         self.cond = threading.Condition()
         self.closed = False
         self.confirm_open = False
+        self.page = 0          # number of the page being shown; next_page moves it on
 
     def open_it(self):
         with self.cond:
@@ -336,10 +344,27 @@ class _AlreadyRunningApi:
             self.cond.notify_all()
         self._close()
 
-    def set_confirm_open(self, is_open):
+    def set_confirm_open(self, is_open, page=None):
+        """`page` is the number of the page that was clicked. A click on a page that
+        has been replaced is ignored: its confirmation is gone."""
         with self.cond:
+            if page is not None and page != self.page:
+                return
             self.confirm_open = bool(is_open)
             self.cond.notify_all()
+
+    def next_page(self, poll_interval):
+        """Wait until no confirmation is open, then make way for a new page. Returns
+        its number, or None when the window closed. From here on a click on the old
+        page can't set confirm_open, so the caller can load the new page without
+        holding `cond`."""
+        with self.cond:
+            while self.confirm_open and not self.closed:
+                self.cond.wait(timeout=poll_interval)
+            if self.closed:
+                return None
+            self.page += 1
+            return self.page
 
     def mark_closed(self):
         with self.cond:
@@ -376,9 +401,11 @@ def _show_already_running(mode, port, remaining_poll, *,
       ("stop", None)   -- stop the running instance and start fresh
       ("close", None)  -- nothing to do (dismissed, or no pywebview)
 
-    When `port` is still None the window shows 'Starting…' and finishes the port
-    poll in a background thread, then swaps to the buttons -- or, in browser mode
-    once a port appears, opens a tab and closes. One webview.start()."""
+    When `port` is still None the window shows 'Starting…' for about 30 seconds,
+    then 'still starting' with a Stop button, while a background thread waits
+    until a port appears or the first copy closes. It then swaps to the buttons --
+    or, in browser mode once a port appears, opens a tab and closes; if the first
+    copy closed, it says to open Oshiire again. One webview.start()."""
     try:
         import webview
     except ImportError:
@@ -401,12 +428,6 @@ def _show_already_running(mode, port, remaining_poll, *,
     except Exception:
         pass
 
-    def _wait_confirm_clear():
-        with api.cond:
-            while api.confirm_open and not api.closed:
-                api.cond.wait(timeout=poll_interval)
-            return not api.closed
-
     def _sleep_cancelable(seconds):
         with api.cond:
             if api.closed:
@@ -416,9 +437,8 @@ def _show_already_running(mode, port, remaining_poll, *,
 
     def _deliver_port(open_port):
         with api.cond:
-            while api.confirm_open and not api.closed:
-                api.cond.wait(timeout=poll_interval)
-            if api.closed:
+            page = api.next_page(poll_interval)
+            if page is None:
                 return
             state["port"] = open_port
             if mode == "browser":
@@ -437,12 +457,12 @@ def _show_already_running(mode, port, remaining_poll, *,
                 pass
         else:
             try:
-                window.load_html(_already_running_html(can_open=True))
+                window.load_html(_already_running_html(can_open=True, page=page))
             except Exception:
                 pass
 
     def _deliver_exited():
-        if not _wait_confirm_clear():
+        if api.next_page(poll_interval) is None:
             return
         try:
             window.load_html(_exited_before_ready_html())
@@ -484,11 +504,12 @@ def _show_already_running(mode, port, remaining_poll, *,
                     return
                 next_lock_check = time.monotonic() + lock_check_interval
                 if not showed_slow:
-                    if not _wait_confirm_clear():
+                    page = api.next_page(poll_interval)
+                    if page is None:
                         return
                     showed_slow = True
                     try:
-                        window.load_html(_still_starting_html())
+                        window.load_html(_still_starting_html(page))
                     except Exception:
                         pass
 
@@ -664,8 +685,10 @@ def _parse_iso_datetime(value):
 
 def _powershell_scan():
     """Scan python/pythonw processes via PowerShell's CIM, returning the PID of
-    the first whose command line runs this repo's app.py, or None. Each process
-    prints one `pid|commandline` line (a PID can't contain '|', so split once)."""
+    the earliest-started one whose command line runs this repo's app.py, or None.
+    Our own process and its parents are excluded. Each process prints one
+    `pid|parent pid|start time|commandline` line (only the command line can
+    contain '|', so split three times)."""
     out = _run_capture(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command",
          "Get-CimInstance Win32_Process -Filter "
@@ -773,8 +796,9 @@ _PY_NAMES = {"python.exe", "pythonw.exe", "python", "pythonw", "python3"}
 
 
 def _wmic_scan():
-    """Scan python/pythonw processes via `wmic`, returning the PID of the first
-    whose command line runs this repo's app.py, or None. Legacy Windows fallback
+    """Scan python/pythonw processes via `wmic`, returning the PID of the
+    earliest-started one whose command line runs this repo's app.py, or None. Our
+    own process and its parents are excluded. Legacy Windows fallback
     (wmic is absent on current Windows 11, so PowerShell is tried first)."""
     out = _run_capture(
         ["wmic", "process", "where",
@@ -958,8 +982,17 @@ def _stop_and_restart(lock_pid):
     runs this repo's app.py. Returns True when a fresh instance was launched."""
     pid = _find_holder_pid(lock_pid)
     if pid is None:
-        print("Couldn't find the running Oshiire process to stop.")
-        return False
+        handle = acquire_single_instance()
+        if handle is None:
+            print("Couldn't find the running Oshiire process to stop.")
+            return False
+        # Nothing to stop: the first copy already closed.
+        try:
+            handle.close()
+        except Exception:
+            pass
+        _spawn_fresh_app()
+        return True
     if not _pid_runs_our_app(pid):  # final guard; never kill by image name
         print("Refusing to stop a process that doesn't look like this Oshiire.")
         return False

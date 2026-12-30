@@ -2381,8 +2381,9 @@ def _job_stream(steps, *, run_btn, run_label, back_btn, status_md, log_box,
 
 def _ingest_result_extra(outcome, res, whole_list=False):
     """Ingest's result shows a 'Free up space' button when the run found nothing
-    new -- a full saved listing is the usual cause. That is exactly the ingest
-    success whose job_result offers no next-step button (seal, no next_label)."""
+    new after reading a nearly full saved list. That is exactly the ingest
+    success whose job_result offers no next-step button (seal, no next_label)
+    and names it as the secondary one."""
     nothing_new = outcome == "success" and res.seal and not res.next_label
     show_freeup = nothing_new and res.secondary_label == "Free up space"
     # "Check my whole saved list" too, unless this run already went through all of it.
@@ -3700,6 +3701,9 @@ def _form_intent(selected, key, existing_keys, same, noun):
                     "secondary", False)
         return ("new", f"Save new {noun}", "primary", True)
     if key and same is same_series_name:
+        if key != selected and selected in existing_keys and key in existing_keys:
+            return ("rename_clash", f"Can't rename — “{key}” already exists",
+                    "secondary", False)
         target_exact = _normalize_series_name(key)
         if _normalize_series_name(selected) != target_exact:
             exact_other = next(
@@ -3756,6 +3760,15 @@ def _resolve_pick(selected, keys, same):
     if canon is not None:
         return ("match", canon)
     return ("new", text)
+
+
+def _respelled_key(intent, selected, keys):
+    """The stored key a Save in place edits, for the series-named panels: it takes
+    the spelling in the name box. None when the click isn't an in-place save."""
+    if intent != "update":
+        return None
+    kind, key = _resolve_pick(selected, keys, same_series_name)
+    return key if kind == "match" else None
 
 
 def _new_entry_status(text, noun):
@@ -4795,7 +4808,8 @@ def on_fa_save(key_text, folder_text, is_null, selected, shown_label=None):
     renamed_from = selected if intent == "rename" else None
     if renamed_from:
         remove_franchise_alias(renamed_from, layout)
-    save_franchise_alias(key, folder, layout)
+    save_franchise_alias(key, folder, layout,
+                         respell=_respelled_key(intent, selected, sorted(_fa_table())))
     stored_key = lookup_ci(_fa_table(), key)[0] or key
 
     shown = "`null` (no folder yet)" if folder is None else f"→ **{folder}**"
@@ -5021,7 +5035,8 @@ def on_sa_save(key_text, canonical_text, selected, shown_label=None):
     renamed_from = selected if intent == "rename" else None
     if renamed_from:
         remove_series_alias(renamed_from)
-    saved_aliases = save_series_alias(key, canonical)
+    saved_aliases = save_series_alias(
+        key, canonical, respell=_respelled_key(intent, selected, sorted(load_series_aliases())))
     _refresh_series_aliases()
     stored_key = lookup_ci(saved_aliases, key)[0] or key
     action = (f"Renamed **{renamed_from}** → **{stored_key}**" if renamed_from else f"Saved **{stored_key}**")
@@ -5059,6 +5074,9 @@ def _sn_entries():
 
 def _sn_find(full_name):
     entries = _sn_entries()
+    for code, full in entries:
+        if full == full_name:
+            return code, full
     target_exact = _normalize_series_name(full_name)
     for code, full in entries:
         if _normalize_series_name(full) == target_exact:
@@ -5128,15 +5146,17 @@ def on_sn_save(code_text, full_text, selected, shown_label=None):
         return _sn_render(selected=selected, code_text=code_text, full_text=full_text,
                           status="⚠️ Code is empty — nothing saved.")
     path = _sn_path()
-    collision = find_shortname_collision(path, code, full)
+    fulls = [f for _c, f in _sn_entries()]
+    intent, label, _v, _i = _form_intent(
+        selected, full_text, fulls, same_series_name, "shortname")
+    respell = _respelled_key(intent, selected, fulls)
+    collision = find_shortname_collision(path, code, respell or full)
     if collision:
         return _sn_render(selected=selected, code_text=code_text, full_text=full_text,
                           status=(f"⚠️ Code **{code}** is already used by “{collision}”. "
                                   f"Pick a different code — nothing saved."))
     # Identity is full_name, so a changed full name is a rename: drop the old
     # line first, or the file keeps both under two codes.
-    intent, label, _v, _i = _form_intent(
-        selected, full_text, [f for _c, f in _sn_entries()], same_series_name, "shortname")
     refusal = _rename_guard(intent, label, shown_label)
     if refusal is not None:
         return _sn_render(selected=selected if intent != "exists" else None,
@@ -5144,7 +5164,7 @@ def on_sn_save(code_text, full_text, selected, shown_label=None):
     renamed_from = selected if intent == "rename" else None
     if renamed_from:
         remove_shortname_entry(path, renamed_from)
-    save_shortname_entry(path, code, full)
+    save_shortname_entry(path, code, full, respell=respell)
     _refresh_shortname_entries()
     if not verify_shortname_entry(path, code, full):
         return _sn_render(selected=full,
