@@ -4,7 +4,7 @@ All notable changes to Oshiire are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.2.0] - 2026-12-30
 
 ### Fixed
 - If Ingest is interrupted partway (an error, a closed window, a crash), the next run now goes through your whole saved list. Before, it stopped at the first page it already had, and the saves further back were missed.

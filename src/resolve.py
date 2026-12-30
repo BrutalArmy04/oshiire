@@ -746,6 +746,11 @@ def on_create_character_folder(folder_name_text):
             f"'{final_name}' is already an alternate name for '{alias_target}' in {folder_name}. "
             f"Use 'map alias to selected character' instead of creating a second folder."
         )
+    # A needs_folder flag already proves neither name order matched (archive.py's
+    # resolve_character tries the swap), so reversal can't rescue the lookup --
+    # but it CAN stop this click from creating "Kuki Shinobu/" next to an
+    # existing "Shinobu Kuki/". Creating a folder is the one irreversible half
+    # of this screen, so the near-duplicate gets refused, not merged.
     existing, is_reversed = find_character_folder_match(
         franchise_def.get("characters", []), final_name
     )
