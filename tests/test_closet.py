@@ -140,9 +140,27 @@ class JobResultTest(unittest.TestCase):
 
         res = review.job_result("ingest", "success", {"new_waiting": 0})
         self.assertTrue(res.seal)
-        self.assertIn("Nothing new to review.", res.sentence)
-        self.assertIn("1,000", res.sentence)
+        self.assertEqual(res.sentence, "Done. Nothing new to review.")
         self.assertIsNone(res.next_label)
+        self.assertIsNone(res.secondary_label)
+
+        res_near_full = review.job_result("ingest", "success", {
+            "new_waiting": 0, "listing_whole": True, "listing_items": 950,
+        })
+        self.assertTrue(res_near_full.seal)
+        self.assertIn("Nothing new to review.", res_near_full.sentence)
+        self.assertIn("1,000", res_near_full.sentence)
+        self.assertIsNone(res_near_full.next_label)
+        self.assertEqual(res_near_full.secondary_label, "Free up space")
+
+        for counts in (
+            {"new_waiting": 0, "listing_whole": True, "listing_items": 949},
+            {"new_waiting": 0, "listing_whole": False, "listing_items": 1000},
+        ):
+            with self.subTest(counts=counts):
+                res_plain = review.job_result("ingest", "success", counts)
+                self.assertEqual(res_plain.sentence, "Done. Nothing new to review.")
+                self.assertIsNone(res_plain.secondary_label)
 
     def test_counts_use_thousands_separators(self):
         """Every count sentence renders large numbers with thousands separators

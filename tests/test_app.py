@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -1094,6 +1096,371 @@ class MainDataRootTest(unittest.TestCase):
         # The log path is shown absolute -- in a release it is not next to the app.
         log_line = [l for l in printed.splitlines() if l.startswith("Full log: ")][0]
         self.assertTrue(Path(log_line[len("Full log: "):]).is_absolute())
+
+
+class _FakeEvent:
+    def __init__(self):
+        self._handlers = []
+
+    def __iadd__(self, fn):
+        self._handlers.append(fn)
+        return self
+
+    def fire(self):
+        for fn in list(self._handlers):
+            fn()
+
+
+class _FakeWindow:
+    """Headless stand-in for pywebview's window."""
+
+    def __init__(self, html, js_api, *, on_load_html=None, on_destroy=None):
+        self.htmls = [html]
+        self.js_api = js_api
+        self.destroyed = False
+        self.events = types.SimpleNamespace(closing=_FakeEvent(), closed=_FakeEvent())
+        self.html_event = threading.Event()
+        self.destroy_event = threading.Event()
+        self._on_load_html = on_load_html
+        self._on_destroy = on_destroy
+
+    def load_html(self, html):
+        self.htmls.append(html)
+        self.html_event.set()
+        if self._on_load_html is not None:
+            self._on_load_html(self, html)
+
+    def destroy(self):
+        self.destroyed = True
+        self.destroy_event.set()
+        if self._on_destroy is not None:
+            self._on_destroy(self)
+
+
+class SlowStartSecondLaunchTest(unittest.TestCase):
+    """Part 5: keep waiting past 30s, one-time legacy probe, lock-based exit
+    detection (checked ~3s while port is polled ~0.5s), confirm-open guard,
+    no post-close tab, and no deadlock when window closes as port appears."""
+
+    def _run_with_fake_webview(self, mode, start_driver, *, remaining_poll=0.05,
+                               poll_interval=0.01, lock_check_interval=0.04,
+                               on_load_html=None, on_destroy=None):
+        created = {}
+
+        def create_window(title, html, width, height, js_api):
+            win = _FakeWindow(html, js_api, on_load_html=on_load_html, on_destroy=on_destroy)
+            created["window"] = win
+            return win
+
+        def start():
+            start_driver(created["window"])
+
+        fake_webview = types.SimpleNamespace(create_window=create_window, start=start)
+        with mock.patch.dict(sys.modules, {"webview": fake_webview}):
+            result = app._show_already_running(
+                mode, None, remaining_poll,
+                poll_interval=poll_interval,
+                lock_check_interval=lock_check_interval,
+            )
+        return result, created["window"]
+
+    def test_slow_start_shows_still_starting_then_browser_opens_and_closes(self):
+        port_box = [None]
+        opened = []
+
+        def driver(win):
+            self.assertTrue(win.html_event.wait(timeout=2.0))
+            self.assertIn("still starting", win.htmls[-1].lower())
+            self.assertIn("few minutes after a large download", win.htmls[-1].lower())
+            self.assertIn("Stop it and start fresh", win.htmls[-1])
+            port_box[0] = 7862
+            self.assertTrue(win.destroy_event.wait(timeout=2.0))
+
+        with mock.patch.object(app, "read_recorded_port", side_effect=lambda: port_box[0]), \
+             mock.patch.object(app, "_discover_oshiire_port", return_value=None) as probe, \
+             mock.patch.object(app, "acquire_single_instance", return_value=None), \
+             mock.patch.object(app.settings, "theme", return_value="system"), \
+             mock.patch("webbrowser.open", side_effect=opened.append):
+            result, win = self._run_with_fake_webview("browser", driver)
+
+        self.assertEqual(result, ("open_handled", None))
+        self.assertEqual(opened, ["http://127.0.0.1:7862/"])
+        self.assertTrue(win.destroyed)
+        probe.assert_called_once_with(None)  # one-time legacy check only
+
+    def test_slow_start_native_mode_shows_working_open_it(self):
+        port_box = [None]
+
+        def driver(win):
+            self.assertTrue(win.html_event.wait(timeout=2.0))
+            self.assertIn("still starting", win.htmls[-1].lower())
+            win.html_event.clear()
+            port_box[0] = 7863
+            self.assertTrue(win.html_event.wait(timeout=2.0))
+            self.assertIn("pywebview.api.open_it()", win.htmls[-1])
+            win.js_api.open_it()
+
+        with mock.patch.object(app, "read_recorded_port", side_effect=lambda: port_box[0]), \
+             mock.patch.object(app, "_discover_oshiire_port", return_value=None), \
+             mock.patch.object(app, "acquire_single_instance", return_value=None):
+            result, _win = self._run_with_fake_webview("native", driver)
+
+        self.assertEqual(result, ("open", 7863))
+
+    def test_legacy_instance_found_by_one_time_probe(self):
+        opened = []
+
+        def driver(win):
+            self.assertTrue(win.destroy_event.wait(timeout=2.0))
+
+        with mock.patch.object(app, "read_recorded_port", return_value=None), \
+             mock.patch.object(app, "_discover_oshiire_port", return_value=7860) as probe, \
+             mock.patch.object(app, "acquire_single_instance", return_value=None), \
+             mock.patch.object(app.settings, "theme", return_value="system"), \
+             mock.patch("webbrowser.open", side_effect=opened.append):
+            result, _win = self._run_with_fake_webview("browser", driver)
+
+        self.assertEqual(result, ("open_handled", None))
+        self.assertEqual(opened, ["http://127.0.0.1:7860/"])
+        probe.assert_called_once_with(None)
+
+    def test_first_copy_exits_before_ready_releases_lock_and_says_open_again(self):
+        fake_handle = mock.Mock()
+
+        def driver(win):
+            self.assertTrue(win.html_event.wait(timeout=2.0))
+
+        with mock.patch.object(app, "read_recorded_port", return_value=None), \
+             mock.patch.object(app, "_discover_oshiire_port", return_value=None), \
+             mock.patch.object(app, "acquire_single_instance", return_value=fake_handle):
+            result, win = self._run_with_fake_webview(
+                "browser", driver, remaining_poll=10.0, lock_check_interval=0.02
+            )
+
+        self.assertEqual(result, ("close", None))
+        fake_handle.close.assert_called_once()
+        self.assertIn("open oshiire again", win.htmls[-1].lower())
+
+    def test_lock_is_checked_much_less_often_than_port(self):
+        port_calls = 0
+        lock_calls = 0
+        done = threading.Event()
+
+        def read_port():
+            nonlocal port_calls
+            port_calls += 1
+            if port_calls >= 12:
+                done.set()
+            return None
+
+        def try_lock():
+            nonlocal lock_calls
+            lock_calls += 1
+            return None
+
+        def driver(win):
+            self.assertTrue(done.wait(timeout=2.0))
+            win.events.closing.fire()
+
+        with mock.patch.object(app, "read_recorded_port", side_effect=read_port), \
+             mock.patch.object(app, "acquire_single_instance", side_effect=try_lock), \
+             mock.patch.object(app, "_discover_oshiire_port", return_value=None):
+            self._run_with_fake_webview(
+                "browser", driver, remaining_poll=10.0,
+                poll_interval=0.01, lock_check_interval=0.06,
+            )
+
+        self.assertGreaterEqual(port_calls, 12)
+        self.assertLess(lock_calls, port_calls)
+
+    def test_confirm_open_blocks_page_replace_until_cancel_or_stop(self):
+        port_box = [None]
+
+        def driver_cancel(win):
+            self.assertTrue(win.html_event.wait(timeout=2.0))
+            win.html_event.clear()
+            win.js_api.set_confirm_open(True)
+            port_box[0] = 7864
+            time.sleep(0.08)
+            # Must NOT have replaced the page while confirmation is open.
+            self.assertFalse(win.html_event.is_set())
+            self.assertIn("still starting", win.htmls[-1].lower())
+            # Cancelling confirmation lets the transition happen immediately.
+            win.js_api.set_confirm_open(False)
+            self.assertTrue(win.html_event.wait(timeout=2.0))
+            self.assertIn("pywebview.api.open_it()", win.htmls[-1])
+            win.js_api.open_it()
+
+        with mock.patch.object(app, "read_recorded_port", side_effect=lambda: port_box[0]), \
+             mock.patch.object(app, "_discover_oshiire_port", return_value=None), \
+             mock.patch.object(app, "acquire_single_instance", return_value=None):
+            res, _ = self._run_with_fake_webview("native", driver_cancel)
+        self.assertEqual(res, ("open", 7864))
+
+        # Pressing Stop while confirm is open ends waiting and never opens a tab.
+        port_box[0] = None
+        opened = []
+
+        def driver_stop(win):
+            self.assertTrue(win.html_event.wait(timeout=2.0))
+            win.js_api.set_confirm_open(True)
+            port_box[0] = 7864
+            time.sleep(0.06)
+            win.js_api.stop_it()
+
+        with mock.patch.object(app, "read_recorded_port", side_effect=lambda: port_box[0]), \
+             mock.patch.object(app, "_discover_oshiire_port", return_value=None), \
+             mock.patch.object(app, "acquire_single_instance", return_value=None), \
+             mock.patch("webbrowser.open", side_effect=opened.append):
+            res, _ = self._run_with_fake_webview("browser", driver_stop)
+        self.assertEqual(res, ("stop", None))
+        self.assertEqual(opened, [])
+
+    def test_closing_window_while_port_appears_never_deadlocks_or_opens_tab(self):
+        """Refinement #2: window callbacks (closing/closed) re-enter api.mark_closed;
+        releasing api.cond before load_html/destroy/webbrowser.open guarantees no
+        deadlock, and closing stops waiting without ever opening a tab afterwards."""
+        port_box = [None]
+        opened = []
+        poll_started = threading.Event()
+
+        def read_port():
+            poll_started.set()
+            return port_box[0]
+
+        def driver(win):
+            self.assertTrue(poll_started.wait(timeout=2.0))
+            # Close the window just before the port appears.
+            win.events.closing.fire()
+            win.events.closed.fire()
+            port_box[0] = 7865
+            time.sleep(0.05)
+
+        with mock.patch.object(app, "read_recorded_port", side_effect=read_port), \
+             mock.patch.object(app, "_discover_oshiire_port", return_value=None), \
+             mock.patch.object(app, "acquire_single_instance", return_value=None), \
+             mock.patch("webbrowser.open", side_effect=opened.append):
+            res, _ = self._run_with_fake_webview("browser", driver, remaining_poll=10.0)
+        self.assertEqual(res, ("close", None))
+        self.assertEqual(opened, [])
+
+        # Also prove destroy()/load_html() firing closing synchronously never deadlocks
+        # (would hang forever if api.cond were still held across destroy/load_html).
+        def reenter_closing(win, _html=None):
+            win.events.closing.fire()
+
+        finished = threading.Event()
+        with mock.patch.object(app, "read_recorded_port", return_value=7866), \
+             mock.patch.object(app.settings, "theme", return_value="system"), \
+             mock.patch("webbrowser.open", side_effect=opened.append):
+            res2, _ = self._run_with_fake_webview(
+                "browser",
+                lambda win: (win.destroy_event.wait(timeout=2.0), finished.set()),
+                on_destroy=reenter_closing,
+            )
+        self.assertTrue(finished.is_set())
+        self.assertEqual(res2, ("open_handled", None))
+        self.assertEqual(opened, ["http://127.0.0.1:7866/"])
+
+
+class ProcessScanExclusionAndOrderTest(unittest.TestCase):
+    """Refinement #1: all three process scans (psutil, PowerShell, wmic) exclude
+    our own PID and our ancestor/parent processes, and pick the earliest-started
+    candidate when several match."""
+
+    def test_psutil_excludes_self_and_ancestors_and_picks_earliest(self):
+        def make_proc(pid, ppid, create_time, cmdline):
+            p = mock.Mock()
+            p.pid = pid
+            p.info = {"name": "pythonw.exe", "cmdline": cmdline, "cwd": None,
+                      "ppid": ppid, "create_time": create_time}
+            return p
+
+        app_cmd = ["pythonw.exe", str(app.APP_PY)]
+        procs = [
+            make_proc(500, 400, 50.0, app_cmd),   # our grandparent (ancestor!)
+            make_proc(400, 500, 60.0, app_cmd),   # our parent (venv launcher!)
+            make_proc(300, 400, 70.0, app_cmd),   # ourselves!
+            make_proc(200, 1, 200.0, app_cmd),    # newer real candidate
+            make_proc(150, 1, 100.0, app_cmd),    # oldest real candidate -> winner
+        ]
+        fake_ps = mock.Mock()
+        fake_ps.Process.return_value.parents.return_value = [
+            types.SimpleNamespace(pid=400),
+            types.SimpleNamespace(pid=500),
+        ]
+        fake_ps.process_iter.return_value = procs
+
+        with mock.patch.object(app, "_psutil", return_value=fake_ps), \
+             mock.patch.object(app.os, "getpid", return_value=300), \
+             mock.patch.object(app.os, "getppid", return_value=400):
+            self.assertEqual(app._scan_for_holder_pid(), 150)
+
+        # Only self + parent present -> None.
+        fake_ps.process_iter.return_value = procs[:3]
+        with mock.patch.object(app, "_psutil", return_value=fake_ps), \
+             mock.patch.object(app.os, "getpid", return_value=300), \
+             mock.patch.object(app.os, "getppid", return_value=400):
+            self.assertIsNone(app._scan_for_holder_pid())
+
+    def test_powershell_excludes_self_and_ancestors_and_picks_earliest(self):
+        cmd = f'pythonw.exe "{app.APP_PY}"'
+        out = "\n".join([
+            f"500|1|2026-12-30T10:00:00.0000000Z|{cmd}",   # grandparent
+            f"400|500|2026-12-30T10:00:01.0000000Z|{cmd}", # parent launcher
+            f"300|400|2026-12-30T10:00:02.0000000Z|{cmd}", # self
+            f"200|1|2026-12-30T12:00:00.0000000Z|{cmd}",   # later candidate
+            f"150|1|2026-12-30T11:00:00.0000000Z|{cmd}",   # earlier candidate -> winner
+        ])
+        with mock.patch.object(app, "_run_capture", return_value=out), \
+             mock.patch.object(app.os, "getpid", return_value=300), \
+             mock.patch.object(app.os, "getppid", return_value=400):
+            self.assertEqual(app._powershell_scan(), 150)
+
+        only_self = "\n".join(out.splitlines()[:3])
+        with mock.patch.object(app, "_run_capture", return_value=only_self), \
+             mock.patch.object(app.os, "getpid", return_value=300), \
+             mock.patch.object(app.os, "getppid", return_value=400):
+            self.assertIsNone(app._powershell_scan())
+
+    def test_wmic_excludes_self_and_ancestors_and_picks_earliest(self):
+        cmd = f'pythonw.exe "{app.APP_PY}"'
+        out = textwrap.dedent(f"""\
+            CommandLine={cmd}
+            CreationDate=20261230100000.000000+000
+            ParentProcessId=1
+            ProcessId=500
+
+            CommandLine={cmd}
+            CreationDate=20261230100001.000000+000
+            ParentProcessId=500
+            ProcessId=400
+
+            CommandLine={cmd}
+            CreationDate=20261230100002.000000+000
+            ParentProcessId=400
+            ProcessId=300
+
+            CommandLine={cmd}
+            CreationDate=20261230120000.000000+000
+            ParentProcessId=1
+            ProcessId=200
+
+            CommandLine={cmd}
+            CreationDate=20261230110000.000000+000
+            ParentProcessId=1
+            ProcessId=150
+        """)
+        with mock.patch.object(app, "_run_capture", return_value=out), \
+             mock.patch.object(app.os, "getpid", return_value=300), \
+             mock.patch.object(app.os, "getppid", return_value=400):
+            self.assertEqual(app._wmic_scan(), 150)
+
+        only_self = "\n\n".join(out.strip().split("\n\n")[:3])
+        with mock.patch.object(app, "_run_capture", return_value=only_self), \
+             mock.patch.object(app.os, "getpid", return_value=300), \
+             mock.patch.object(app.os, "getppid", return_value=400):
+            self.assertIsNone(app._wmic_scan())
 
 
 if __name__ == "__main__":

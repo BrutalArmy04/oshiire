@@ -219,6 +219,17 @@ def parse_leftovers(line):
     return int(match.group(1)) if match else None
 
 
+_LISTING_RE = re.compile(r"^OSHIIRE_LISTING items=(\d+) whole=([01])$")
+
+
+def parse_listing_info(line):
+    """{"listing_items": n, "listing_whole": bool} for an OSHIIRE_LISTING line, else None."""
+    match = _LISTING_RE.match(line.strip())
+    if not match:
+        return None
+    return {"listing_items": int(match.group(1)), "listing_whole": match.group(2) == "1"}
+
+
 # --------------------------------------------------------------------------- #
 # Single-job lock
 # --------------------------------------------------------------------------- #

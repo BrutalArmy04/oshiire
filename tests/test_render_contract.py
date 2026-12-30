@@ -1272,12 +1272,27 @@ class RenderContractTest(unittest.TestCase):
         """A nothing-new Ingest success reveals the Free up space button and says
         why; a with-images success hides it (Go to Review is offered instead)."""
         review = self.review
-        res_none = review.job_result("ingest", "success", {"new_waiting": 0})
-        self.assertIn("Nothing new to review", res_none.sentence)
-        self.assertIn("1,000", res_none.sentence)
-        self.assertIsNone(res_none.next_label)
-        extra = review._ingest_result_extra("success", res_none)
-        self.assertEqual(extra[review.ingest_freeup_btn]["elem_classes"], [])
+        res_full = review.job_result("ingest", "success", {
+            "new_waiting": 0, "listing_whole": True, "listing_items": 950,
+        })
+        self.assertIn("Nothing new to review", res_full.sentence)
+        self.assertIn("1,000", res_full.sentence)
+        self.assertIsNone(res_full.next_label)
+        extra_full = review._ingest_result_extra("success", res_full)
+        self.assertEqual(extra_full[review.ingest_freeup_btn]["elem_classes"], [])
+        self.assertEqual(extra_full[review.ingest_whole_btn]["elem_classes"], [])
+
+        for counts in (
+            {"new_waiting": 0},
+            {"new_waiting": 0, "listing_whole": True, "listing_items": 949},
+            {"new_waiting": 0, "listing_whole": False, "listing_items": 1000},
+        ):
+            with self.subTest(counts=counts):
+                res_plain = review.job_result("ingest", "success", counts)
+                self.assertEqual(res_plain.sentence, "Done. Nothing new to review.")
+                extra_plain = review._ingest_result_extra("success", res_plain)
+                self.assertEqual(extra_plain[review.ingest_freeup_btn]["elem_classes"], ["page-hidden"])
+                self.assertEqual(extra_plain[review.ingest_whole_btn]["elem_classes"], [])
 
         res_some = review.job_result("ingest", "success", {"new_waiting": 3})
         self.assertEqual(res_some.next_label, "Go to Review")

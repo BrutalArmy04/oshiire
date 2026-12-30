@@ -4,6 +4,15 @@ All notable changes to Oshiire are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- AI tagging now shows live progress while it works, saves every 25 images and at the end (keeping finished work if interrupted or if the model fails, and saving nothing when there is nothing to tag), and skips unreadable image files with a log message instead of stopping the run.
+- After an Ingest that finds nothing new, the "about 1,000 posts" hint and "Free up space" button now appear only when the walk read your whole saved list and it held 950 items or more (counting saved comments too, not promoted posts). Otherwise it says "Done. Nothing new to review." and hides that button.
+- AI tagging no longer lists the same character twice when the model returns both a bare tag and a franchise-qualified tag, without using up group-character slots or losing the franchise. Review also drops duplicate lines in the character box when you accept older entries.
+- Franchise names that differ only by Latin accents (such as "Pokémon" and "Pokemon") now match each other across routing, Sync, tagging, Review, Resolve, shortnames, and aliases, while leaving Japanese unchanged and letting separate configured spellings each keep their own settings.
+- Opening Oshiire a second time during a slow start now keeps waiting instead of giving up after 30 seconds: after about 30 seconds it explains that startup can take a few minutes after a large download and offers "Stop it and start fresh", connects automatically when the first copy is ready, tells you to open Oshiire again if the first copy exited before ready, and never stops itself when stopping a starting copy.
+
 ## [1.2.0] - 2026-12-30
 
 ### Fixed

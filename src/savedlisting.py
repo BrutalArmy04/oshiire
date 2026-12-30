@@ -139,6 +139,22 @@ def _row(attrs, title):
     }
 
 
+def parse_listing_with_count(html):
+    parser = _ListingParser()
+    parser.feed(html or "")
+    rows = []
+    listed = 0
+    for thing in parser.things:
+        attrs = thing["attrs"]
+        if attrs.get("data-promoted") == "true":
+            continue
+        listed += 1
+        if not attrs["data-fullname"].startswith("t3_"):
+            continue
+        rows.append(_row(attrs, thing["title"]))
+    return rows, parser.next_href, listed
+
+
 def parse_listing(html):
     """(rows, next_href) for one listing page's HTML.
 
@@ -146,17 +162,8 @@ def parse_listing(html):
     the raw `.next-button a` href (None on the last page); `fetch_page` is what
     vets it before anything follows it.
     """
-    parser = _ListingParser()
-    parser.feed(html or "")
-    rows = []
-    for thing in parser.things:
-        attrs = thing["attrs"]
-        if not attrs["data-fullname"].startswith("t3_"):
-            continue
-        if attrs.get("data-promoted") == "true":
-            continue
-        rows.append(_row(attrs, thing["title"]))
-    return rows, parser.next_href
+    rows, next_href, _listed = parse_listing_with_count(html)
+    return rows, next_href
 
 
 def classify_row(row):
@@ -236,5 +243,5 @@ def fetch_page(url, cookie=None):
     redditclient.raise_for_status(resp)
     if is_login_wall(resp.url, text) or not logged_in:
         raise SavedAuthError("the saved listing came back logged out")
-    rows, next_href = parse_listing(text)
-    return rows, (_follow_url(next_href) if next_href else None)
+    rows, next_href, listed = parse_listing_with_count(text)
+    return rows, (_follow_url(next_href) if next_href else None), listed

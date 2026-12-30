@@ -456,6 +456,46 @@ class IngestPageTest(SafetyCase):
             list(r.on_ingest_whole_list())
         run.assert_called_once_with(True)
 
+    def test_job_stream_hides_listing_line_and_passes_it_to_job_result(self):
+        r = self.review
+        events = [
+            ("step", "Ingest"),
+            ("line", "downloaded=0 skipped=0 failed=0 tagged=0 pages=40 gallery_retried=0 gallery_expanded=0"),
+            ("line", "OSHIIRE_LISTING items=980 whole=1"),
+            ("done", True, ""),
+        ]
+        with mock.patch.object(r.jobs, "run_steps", side_effect=lambda *a, **k: (e for e in events)), \
+                mock.patch.object(r, "_reload_after_job"):
+            yielded = list(r.on_ingest_run(False))
+        final = yielded[-1]
+        self.assertNotIn("OSHIIRE_LISTING", final[r.ingest_log_box])
+        self.assertIn("1,000", final[r.ingest_result_text])
+        self.assertEqual(final[r.ingest_freeup_btn]["elem_classes"], [])
+
+
+class CharacterBoxDedupeTest(SafetyCase):
+    """Refinement #6: Review deduplicates lines in the character box case-
+    insensitively (keeping first spelling), without stripping accents."""
+
+    def test_accept_dedupes_case_duplicates_but_keeps_distinct_accented_names(self):
+        r = self.review
+        self.assertEqual(
+            r._parse_character_lines("Nero Claudius\nnero claudius\nNero Claudius"),
+            ["Nero Claudius"],
+        )
+        # Must NOT use dedupe_names (which strips non-ASCII accents).
+        self.assertEqual(
+            r._parse_character_lines("Éclair\nEclair"),
+            ["Éclair", "Eclair"],
+        )
+
+        # Accepting an existing manifest entry with a duplicate cleans it up.
+        key = self.current()
+        r.manifest[key]["character_guess"] = ["Nero Claudius", "Nero Claudius"]
+        r.manifest[key]["franchise"] = ["Sun Port"]
+        self.accept("Nero Claudius\nnero claudius", "Sun Port")
+        self.assertEqual(r.manifest[key]["character_guess"], ["Nero Claudius"])
+
 
 if __name__ == "__main__":
     unittest.main()

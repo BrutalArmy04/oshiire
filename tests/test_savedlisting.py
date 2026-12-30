@@ -157,9 +157,28 @@ class FetchPageTest(unittest.TestCase):
         nxt = "https://old.reddit.com/user/TestUser/saved/?count=25&after=t3_a"
         html = page([thing("t3_a", "https://i.redd.it/a.jpg", "i.redd.it")], next_href=nxt)
         with _get_returning(FakeResponse(html)):
-            rows, next_url = sl.fetch_page(self.URL)
+            rows, next_url, listed = sl.fetch_page(self.URL)
         self.assertEqual([r["post_id"] for r in rows], ["t3_a"])
         self.assertEqual(next_url, nxt)
+        self.assertEqual(listed, 1)
+
+    def test_count_includes_comments_but_excludes_promoted(self):
+        html = page([
+            thing("t3_a", "https://i.redd.it/a.jpg", "i.redd.it"),
+            comment_thing("t1_c1"),
+            comment_thing("t1_c2"),
+            thing("t3_ad", "https://i.redd.it/ad.jpg", "i.redd.it", promoted=True),
+        ])
+        rows, next_href, listed = sl.parse_listing_with_count(html)
+        self.assertEqual([r["post_id"] for r in rows], ["t3_a"])
+        self.assertIsNone(next_href)
+        self.assertEqual(listed, 3)
+
+        with _get_returning(FakeResponse(html)):
+            f_rows, f_next, f_listed = sl.fetch_page(self.URL)
+        self.assertEqual([r["post_id"] for r in f_rows], ["t3_a"])
+        self.assertIsNone(f_next)
+        self.assertEqual(f_listed, 3)
 
     def test_last_page_has_no_next_url(self):
         html = page([thing("t3_a", "https://i.redd.it/a.jpg", "i.redd.it")])

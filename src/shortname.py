@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Optional
 
@@ -105,11 +106,8 @@ def canonicalize_series(name: str, aliases: Optional[dict]) -> str:
     never points at another alias and no chain-following is needed here."""
     if not name or not aliases:
         return name
-    target = _normalize_series_name(name)
-    for variant, canonical in aliases.items():
-        if _normalize_series_name(variant) == target:
-            return canonical
-    return name
+    matched, canonical = lookup_ci(aliases, name)
+    return canonical if matched is not None else name
 
 
 def save_series_alias(variant: str, canonical: str, path: Path = SERIES_ALIASES_PATH) -> dict:
@@ -119,7 +117,9 @@ def save_series_alias(variant: str, canonical: str, path: Path = SERIES_ALIASES_
     building a chain."""
     aliases = load_series_aliases(path)
     resolved = canonicalize_series(canonical, aliases)
-    aliases[variant.strip()] = resolved.strip()
+    existing_key, _ = lookup_ci(aliases, variant)
+    stored_key = existing_key if existing_key is not None else variant.strip()
+    aliases[stored_key] = resolved.strip()
     save_series_aliases(aliases, path)
     return aliases
 
@@ -144,7 +144,10 @@ def remove_series_alias(variant: str, path: Path = SERIES_ALIASES_PATH) -> dict:
     keep resolving through the survivor."""
     aliases = load_series_aliases(path)
     target = _normalize_series_name(variant)
-    doomed = [key for key in aliases if _normalize_series_name(key) == target]
+    doomed = [key for key in aliases if _normalize_series_name(key) == target] if target else []
+    if not doomed:
+        folded = _normalize_series_name_folded(variant)
+        doomed = [key for key in aliases if _normalize_series_name_folded(key) == folded] if folded else []
     if not doomed:
         return aliases
     for key in doomed:
@@ -253,7 +256,9 @@ def save_franchise_alias(variant, folder, layout, path=LAYOUT_PATH):
     "franchise is known but has no folder yet" (archive.py reads null that way).
     A real folder name is stored stripped. Atomic via save_layout."""
     table = layout.setdefault("franchise_aliases", {})
-    table[variant.strip()] = folder.strip() if folder else None
+    existing_key, _ = lookup_ci(table, variant)
+    stored_key = existing_key if existing_key is not None else variant.strip()
+    table[stored_key] = folder.strip() if folder else None
     save_layout(layout, path)
     return layout
 
@@ -270,6 +275,9 @@ def remove_franchise_alias(variant, layout, path=LAYOUT_PATH):
         return layout
     target = _normalize_series_name(variant)
     doomed = [k for k in table if _normalize_series_name(k) == target] if target else []
+    if not doomed:
+        folded = _normalize_series_name_folded(variant)
+        doomed = [k for k in table if _normalize_series_name_folded(k) == folded] if folded else []
     if not doomed:
         return layout
     for k in doomed:
@@ -745,15 +753,11 @@ def _validate_new_series_folder(layout: dict, folder: str) -> str:
                 "routing folder."
             )
 
-    target = _normalize_series_name(stripped)
-    for key, value in ((layout or {}).get("franchise_aliases") or {}).items():
-        if _normalize_series_name(key) != target:
-            continue
-        if value is not None and same_series_name(value, stripped):
-            continue
-        shown = value if value is not None else "null"
+    alias_key, alias_val = lookup_ci((layout or {}).get("franchise_aliases") or {}, stripped)
+    if alias_key is not None and not (alias_val is not None and same_series_name(alias_val, stripped)):
+        shown = alias_val if alias_val is not None else "null"
         raise ValueError(
-            f"{stripped!r} is already an alias ({key!r} -> {shown}) that would "
+            f"{stripped!r} is already an alias ({alias_key!r} -> {shown}) that would "
             "intercept it. Remove it under Settings -> Franchise aliases first."
         )
 
@@ -853,7 +857,7 @@ def _apply_series_promotion(layout: dict, code: str, full_name: str,
         seen.add(tag_norm)
 
         landed, _ = franchise_folder_and_def(tag, layout, series_aliases)
-        if landed is not None and same_series_name(landed, folder):
+        if landed is not None and landed == folder:
             continue
 
         canonical = canonicalize_series(tag, series_aliases)
@@ -915,6 +919,24 @@ def promote_series(code: str, full_name: str, into_folder: str, tags: list,
     return report
 
 
+def _resolve_franchise_in_layout(name: str, layout: dict):
+    aliases = layout.get("franchise_aliases", {})
+    franchises = layout.get("franchises", {})
+    matched, folder = _lookup_ci_exact(aliases, name)
+    if matched is not None:
+        return folder, "aliased"
+    matched, _ = _lookup_ci_exact(franchises, name)
+    if matched is not None:
+        return matched, "identity"
+    matched, folder = _lookup_ci_folded(aliases, name)
+    if matched is not None:
+        return folder, "aliased"
+    matched, _ = _lookup_ci_folded(franchises, name)
+    if matched is not None:
+        return matched, "identity"
+    return None, "unmapped"
+
+
 def resolve_franchise(tag_name: str, layout: dict, series_aliases: Optional[dict] = None):
     """Returns (folder_name_or_None, status) where status is one of
     "aliased", "identity", "unmapped". A None folder_name with status
@@ -924,14 +946,25 @@ def resolve_franchise(tag_name: str, layout: dict, series_aliases: Optional[dict
     variant name resolves to its canonical series), then matched against
     layout.json case-insensitively -- so a casing difference in a tag can
     never flag an entry whose franchise is already configured."""
-    tag_name = canonicalize_series(tag_name, series_aliases)
-    matched, folder = lookup_ci(layout.get("franchise_aliases", {}), tag_name)
+    if not tag_name:
+        return None, "unmapped"
+    aliases = layout.get("franchise_aliases", {})
+    franchises = layout.get("franchises", {})
+
+    sa_key, sa_val = _lookup_ci_exact(series_aliases or {}, tag_name)
+    if sa_key is not None:
+        return _resolve_franchise_in_layout(sa_val, layout)
+
+    matched, folder = _lookup_ci_exact(aliases, tag_name)
     if matched is not None:
         return folder, "aliased"
-    matched, _ = lookup_ci(layout.get("franchises", {}), tag_name)
+    matched, _ = _lookup_ci_exact(franchises, tag_name)
     if matched is not None:
         return matched, "identity"
-    return None, "unmapped"
+
+    sa_key, sa_val = _lookup_ci_folded(series_aliases or {}, tag_name)
+    resolved_tag = sa_val if sa_key is not None else tag_name
+    return _resolve_franchise_in_layout(resolved_tag, layout)
 
 
 def _lookup_character(table, name: str):
@@ -1081,12 +1114,32 @@ def dedupe_names(names) -> list:
     return result
 
 
-def lookup_ci(mapping, key: str):
-    """Case-insensitive lookup over a dict (or membership test over a list).
-    Returns (matched_key, value) for a dict, or (matched_key, matched_key) for
-    a list; (None, None) on no match. Always returns the CONFIGURED key, never
-    the caller's casing, so folder names on disk are never renamed by a typo."""
-    if not key:
+def strip_latin_accents(text: str) -> str:
+    """Remove combining accents from Latin letters only, leaving Japanese and
+    other scripts unchanged."""
+    if not text:
+        return ""
+    out = []
+    prev_latin = False
+    for ch in text:
+        if unicodedata.category(ch) == "Mn":
+            if prev_latin:
+                continue
+            out.append(ch)
+            continue
+        if "LATIN" in unicodedata.name(ch, ""):
+            prev_latin = True
+            for part in unicodedata.normalize("NFD", ch):
+                if unicodedata.category(part) != "Mn":
+                    out.append(part)
+        else:
+            prev_latin = False
+            out.append(ch)
+    return "".join(out)
+
+
+def _lookup_ci_exact(mapping, key: str):
+    if not key or not mapping:
         return None, None
     if isinstance(mapping, dict):
         if key in mapping:
@@ -1104,6 +1157,33 @@ def lookup_ci(mapping, key: str):
         if _normalize_series_name(existing_key) == target:
             return existing_key, existing_key
     return None, None
+
+
+def _lookup_ci_folded(mapping, key: str):
+    if not key or not mapping:
+        return None, None
+    target = _normalize_series_name_folded(key)
+    if isinstance(mapping, dict):
+        for existing_key, value in mapping.items():
+            if _normalize_series_name_folded(existing_key) == target:
+                return existing_key, value
+        return None, None
+
+    for existing_key in mapping:
+        if _normalize_series_name_folded(existing_key) == target:
+            return existing_key, existing_key
+    return None, None
+
+
+def lookup_ci(mapping, key: str):
+    """Case-insensitive lookup over a dict (or membership test over a list).
+    Returns (matched_key, value) for a dict, or (matched_key, matched_key) for
+    a list; (None, None) on no match. Always returns the CONFIGURED key, never
+    the caller's casing, so folder names on disk are never renamed by a typo."""
+    matched, value = _lookup_ci_exact(mapping, key)
+    if matched is not None:
+        return matched, value
+    return _lookup_ci_folded(mapping, key)
 
 
 def _parse_shortname_line(line: str) -> Optional[tuple]:
@@ -1146,11 +1226,28 @@ def _normalize_series_name(name: str) -> str:
     return re.sub(r"[!.\s]+$", "", (name or "").strip()).casefold()
 
 
+def _normalize_series_name_folded(name: str) -> str:
+    return strip_latin_accents(_normalize_series_name(name))
+
+
 def same_series_name(a: str, b: str) -> bool:
     """True when two series names differ only in casing/trailing punctuation.
     The public form of the module's comparison rule, so callers never have to
     reach for _normalize_series_name or roll their own .lower()."""
-    return _normalize_series_name(a) == _normalize_series_name(b)
+    return _normalize_series_name_folded(a) == _normalize_series_name_folded(b)
+
+
+def _match_shortname_pass(tag_name: str, shortname_entries: list, norm) -> Optional[str]:
+    tag_norm = norm(tag_name)
+    for code, full_name in shortname_entries:
+        full_norm = norm(full_name)
+        if tag_norm == norm(code) or tag_norm == full_norm:
+            return code
+        if tag_norm and full_norm.startswith(tag_norm) and (
+            len(full_norm) == len(tag_norm) or not full_norm[len(tag_norm)].isalnum()
+        ):
+            return code
+    return None
 
 
 def match_shortname(tag_name: str, shortname_entries: list, aliases: Optional[dict] = None) -> Optional[str]:
@@ -1167,21 +1264,25 @@ def match_shortname(tag_name: str, shortname_entries: list, aliases: Optional[di
     code, or None."""
     if not tag_name:
         return None
-    tag_name = canonicalize_series(tag_name, aliases)
-    tag_norm = _normalize_series_name(tag_name)
-    for code, full_name in shortname_entries:
-        full_norm = _normalize_series_name(full_name)
-        if tag_norm == _normalize_series_name(code) or tag_norm == full_norm:
-            return code
-        if tag_norm and full_norm.startswith(tag_norm) and (
-            len(full_norm) == len(tag_norm) or not full_norm[len(tag_norm)].isalnum()
-        ):
-            return code
-    return None
+    sa_key, sa_val = _lookup_ci_exact(aliases or {}, tag_name)
+    if sa_key is not None:
+        return (
+            _match_shortname_pass(sa_val, shortname_entries, _normalize_series_name)
+            or _match_shortname_pass(sa_val, shortname_entries, _normalize_series_name_folded)
+        )
+    exact = _match_shortname_pass(tag_name, shortname_entries, _normalize_series_name)
+    if exact is not None:
+        return exact
+    sa_key, sa_val = _lookup_ci_folded(aliases or {}, tag_name)
+    resolved = sa_val if sa_key is not None else tag_name
+    return (
+        _match_shortname_pass(resolved, shortname_entries, _normalize_series_name)
+        or _match_shortname_pass(resolved, shortname_entries, _normalize_series_name_folded)
+    )
 
 
 def propose_shortname_code(tag_name: str, shortname_entries: list) -> str:
-    words = [w for w in re.split(r"[^A-Za-z0-9]+", tag_name or "") if w]
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", strip_latin_accents(tag_name or "")) if w]
     if not words:
         return ""
     base = "".join(w[0].upper() for w in words)
@@ -1189,13 +1290,37 @@ def propose_shortname_code(tag_name: str, shortname_entries: list) -> str:
     # Normalized, so a proposal can't collide case-insensitively with an
     # existing code -- match_shortname would treat "mm" and "MM" as the same
     # code, so proposing the second one would create an undecodable pair.
-    used_codes = {_normalize_series_name(code) for code, _ in shortname_entries}
-    if _normalize_series_name(base) not in used_codes:
+    used_codes = {_normalize_series_name_folded(code) for code, _ in shortname_entries}
+    if _normalize_series_name_folded(base) not in used_codes:
         return base
     n = 2
-    while _normalize_series_name(f"{base}{n}") in used_codes:
+    while _normalize_series_name_folded(f"{base}{n}") in used_codes:
         n += 1
     return f"{base}{n}"
+
+
+def _matching_shortname_indices(lines: list, full_name: str):
+    """Returns (indices, exact_matched) for mapping lines matching `full_name`,
+    preferring exact _normalize_series_name matches over accent-folded ones."""
+    target = _normalize_series_name(full_name)
+    if not target:
+        return [], True
+    exact = []
+    for i, line in enumerate(lines):
+        parsed = _parse_shortname_line(line)
+        if parsed is not None and _normalize_series_name(parsed[1]) == target:
+            exact.append(i)
+    if exact:
+        return exact, True
+    folded = _normalize_series_name_folded(full_name)
+    if not folded:
+        return [], False
+    matches = []
+    for i, line in enumerate(lines):
+        parsed = _parse_shortname_line(line)
+        if parsed is not None and _normalize_series_name_folded(parsed[1]) == folded:
+            matches.append(i)
+    return matches, False
 
 
 def find_shortname_collision(shortname_path: Path, code: str, full_name: str) -> Optional[str]:
@@ -1204,10 +1329,17 @@ def find_shortname_collision(shortname_path: Path, code: str, full_name: str) ->
     two different series silently sharing one undecodable code."""
     if not shortname_path.exists():
         return None
-    target_code = _normalize_series_name(code)
-    target_full = _normalize_series_name(full_name)
-    for existing_code, existing_full in _parse_shortname_lines(shortname_path.read_text(encoding="utf-8")):
-        if _normalize_series_name(existing_code) == target_code and _normalize_series_name(existing_full) != target_full:
+    lines = shortname_path.read_text(encoding="utf-8").splitlines()
+    own_indices = set(_matching_shortname_indices(lines, full_name)[0])
+    target_code = _normalize_series_name_folded(code)
+    for i, line in enumerate(lines):
+        if i in own_indices:
+            continue
+        parsed = _parse_shortname_line(line)
+        if parsed is None:
+            continue
+        existing_code, existing_full = parsed
+        if _normalize_series_name_folded(existing_code) == target_code:
             return existing_full
     return None
 
@@ -1218,13 +1350,18 @@ def verify_shortname_entry(shortname_path: Path, code: str, full_name: str) -> b
     persist (e.g. a stale path, a swallowed write error)."""
     if not shortname_path.exists():
         return False
+    lines = shortname_path.read_text(encoding="utf-8").splitlines()
+    indices, _exact = _matching_shortname_indices(lines, full_name)
     target_code = _normalize_series_name(code)
-    target_full = _normalize_series_name(full_name)
-    return any(
-        _normalize_series_name(existing_code) == target_code
-        and _normalize_series_name(existing_full) == target_full
-        for existing_code, existing_full in _parse_shortname_lines(shortname_path.read_text(encoding="utf-8"))
-    )
+    target_code_folded = _normalize_series_name_folded(code)
+    for i in indices:
+        parsed = _parse_shortname_line(lines[i])
+        if parsed is not None and (
+            _normalize_series_name(parsed[0]) == target_code
+            or _normalize_series_name_folded(parsed[0]) == target_code_folded
+        ):
+            return True
+    return False
 
 
 def save_shortname_entry(shortname_path: Path, code: str, full_name: str) -> None:
@@ -1238,18 +1375,16 @@ def save_shortname_entry(shortname_path: Path, code: str, full_name: str) -> Non
     if not (code or "").strip():
         raise ValueError(f"The shortname code for {full_name!r} is blank.")
     lines = shortname_path.read_text(encoding="utf-8").splitlines() if shortname_path.exists() else []
-    target = _normalize_series_name(full_name)
-    new_line = f"{code.strip()} = {full_name.strip()}"
-
-    for i, line in enumerate(lines):
-        parsed = _parse_shortname_line(line)
-        if parsed is None:
-            continue
-        if _normalize_series_name(parsed[1]) == target:
-            lines[i] = new_line
-            break
+    indices, exact = _matching_shortname_indices(lines, full_name)
+    if indices:
+        i = indices[0]
+        if exact:
+            stored_full = full_name.strip()
+        else:
+            stored_full = _parse_shortname_line(lines[i])[1]
+        lines[i] = f"{code.strip()} = {stored_full}"
     else:
-        lines.append(new_line)
+        lines.append(f"{code.strip()} = {full_name.strip()}")
 
     tmp_path = shortname_path.with_suffix(shortname_path.suffix + ".tmp")
     tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="")
@@ -1276,22 +1411,13 @@ def remove_shortname_entry(shortname_path: Path, full_name: str) -> None:
     A `full_name` that isn't there (or a file that doesn't exist) is a clean
     no-op: the file is not rewritten at all, so its mtime and byte layout are
     untouched. Atomic tmp+os.replace, same as the writer."""
-    target = _normalize_series_name(full_name)
-    if not target or not shortname_path.exists():
+    if not _normalize_series_name(full_name) or not shortname_path.exists():
         return
     lines = shortname_path.read_text(encoding="utf-8").splitlines()
-
-    survivors = []
-    removed = False
-    for line in lines:
-        parsed = _parse_shortname_line(line)
-        if parsed is not None and _normalize_series_name(parsed[1]) == target:
-            removed = True
-            continue
-        survivors.append(line)
-
-    if not removed:
+    doomed = set(_matching_shortname_indices(lines, full_name)[0])
+    if not doomed:
         return
+    survivors = [line for i, line in enumerate(lines) if i not in doomed]
 
     tmp_path = shortname_path.with_suffix(shortname_path.suffix + ".tmp")
     tmp_path.write_text("\n".join(survivors) + "\n", encoding="utf-8", newline="")
@@ -1314,12 +1440,9 @@ def shortname_line(shortname_path: Path, full_name: str) -> Optional[str]:
     """The line save_shortname_entry would replace for `full_name`, or None."""
     if not shortname_path.exists():
         return None
-    target = _normalize_series_name(full_name)
-    for line in shortname_path.read_text(encoding="utf-8").splitlines():
-        parsed = _parse_shortname_line(line)
-        if parsed is not None and _normalize_series_name(parsed[1]) == target:
-            return line
-    return None
+    lines = shortname_path.read_text(encoding="utf-8").splitlines()
+    indices, _exact = _matching_shortname_indices(lines, full_name)
+    return lines[indices[0]] if indices else None
 
 
 def revert_shortname_entry(shortname_path: Path, code: str, full_name: str,
@@ -1330,6 +1453,11 @@ def revert_shortname_entry(shortname_path: Path, code: str, full_name: str,
     saved = (code.strip(), full_name.strip())
     lines = shortname_path.read_text(encoding="utf-8").splitlines() if shortname_path.exists() else []
     at = next((i for i, line in enumerate(lines) if _parse_shortname_line(line) == saved), None)
+    if at is None and prior_line is not None:
+        prior_parsed = _parse_shortname_line(prior_line)
+        if prior_parsed is not None and same_series_name(prior_parsed[1], full_name):
+            alt = (code.strip(), prior_parsed[1])
+            at = next((i for i, line in enumerate(lines) if _parse_shortname_line(line) == alt), None)
     if at is None:
         return False
     lines[at:at + 1] = [] if prior_line is None else [prior_line]

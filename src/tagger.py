@@ -11,7 +11,7 @@ from collections import namedtuple
 from pathlib import Path
 
 import fsutil
-from shortname import dedupe_names
+from shortname import dedupe_names, lookup_ci, same_series_name
 
 Guess = namedtuple("Guess", ["name", "confidence", "source"])
 
@@ -191,11 +191,11 @@ def _build_known_franchise_index(sub_map: dict, layout: dict) -> dict:
     for entry in sub_map.values():
         franchise = entry.get("franchise")
         if franchise:
-            index.setdefault(franchise.lower(), franchise)
+            index.setdefault(franchise, franchise)
     for name in layout.get("franchises", {}):
-        index.setdefault(name.lower(), name)
+        index.setdefault(name, name)
     for name in layout.get("franchise_aliases", {}):
-        index.setdefault(name.lower(), name)
+        index.setdefault(name, name)
     return index
 
 
@@ -212,7 +212,7 @@ def extract_parenthetical_franchise(title: str, known_franchises: dict):
         if BY_CREDIT_RE.match(content):
             continue
         if franchise is None:
-            canonical = known_franchises.get(content.lower())
+            _, canonical = lookup_ci(known_franchises, content)
             if canonical:
                 franchise = canonical
     remaining = PAREN_RE.sub("", title).strip()
@@ -391,7 +391,7 @@ def _apply_group_crossover(names, character_index: dict, fallback_franchise):
     resolved = []
     for name in names:
         home = _lookup_home_franchise(name, character_index)
-        if home and home not in resolved:
+        if home and not any(same_series_name(home, seen) for seen in resolved):
             resolved.append(home)
 
     if len(resolved) >= 2:
@@ -404,7 +404,7 @@ def _apply_collab(name: str, character_index: dict, subreddit_franchise: str):
     character's own (independently known) home franchise differs from the
     subreddit's, it's an official collab -- include both, never a crossover."""
     home = _lookup_home_franchise(name, character_index)
-    if home and home != subreddit_franchise:
+    if home and not same_series_name(home, subreddit_franchise):
         return [home, subreddit_franchise]
     return [subreddit_franchise] if subreddit_franchise else []
 

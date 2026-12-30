@@ -9,10 +9,29 @@ ai_tag.py for the selection logic. Never sets crossover or status.
 """
 import re
 
+from PIL import Image
 from imgutils.tagging import wd14
 from imgutils.tagging.wd14 import get_wd14_tags
 
+from shortname import dedupe_names, normalize_name_key, strip_latin_accents
 from tagger import Guess
+
+
+class UnreadableImageError(Exception):
+    """The image file could not be opened or decoded."""
+
+
+def _open_image(image_path):
+    try:
+        img = Image.open(image_path)
+        try:
+            img.load()
+        except Exception:
+            img.close()
+            raise
+        return img
+    except (OSError, Image.DecompressionBombError, SyntaxError, ValueError, EOFError) as exc:
+        raise UnreadableImageError(f"Could not open image {image_path}: {exc}") from exc
 
 # The one Hugging Face repo get_wd14_tags() loads its ONNX model from. imgutils
 # 0.19 has no constant for it -- it is a literal inside wd14._get_wd14_model --
@@ -75,7 +94,7 @@ def _split_tag(tag: str):
 
 
 def _normalize_for_match(s: str) -> str:
-    return _PUNCT_RE.sub("", s.lower()).strip()
+    return _PUNCT_RE.sub("", strip_latin_accents(s).lower()).strip()
 
 
 def _franchise_matches_hint(slug: str, hints: list) -> bool:
@@ -96,13 +115,27 @@ def _humanize_slug(slug: str) -> str:
     return " ".join(w.capitalize() for w in slug.split(" ") if w)
 
 
+def _merge_duplicate_candidates(candidates):
+    titled = [c[0].title() for c in candidates]
+    kept_names = dedupe_names(titled)
+    by_key = {}
+    for (_raw_name, slug, score), display_name in zip(candidates, titled):
+        key = normalize_name_key(display_name) or display_name
+        if key not in by_key:
+            by_key[key] = [display_name, slug, score]
+        elif by_key[key][1] is None and slug is not None:
+            by_key[key][1] = slug
+    return [tuple(by_key[normalize_name_key(name) or name]) for name in kept_names]
+
+
 def guess_franchise_and_character_ai(image_path, franchise_hint=None):
     """Returns (franchise_list, Guess). No crossover element -- AI never sets
     crossover; that stays exactly as metadata/human left it."""
     franchise_hint = list(franchise_hint or [])
-    _, _, character_tags = get_wd14_tags(
-        str(image_path), character_threshold=AI_CHARACTER_THRESHOLD_FLOOR, no_underline=True,
-    )
+    with _open_image(image_path) as img:
+        _, _, character_tags = get_wd14_tags(
+            img, character_threshold=AI_CHARACTER_THRESHOLD_FLOOR, no_underline=True,
+        )
 
     candidates = [(*_split_tag(tag), score) for tag, score in character_tags.items()]
 
@@ -125,16 +158,19 @@ def guess_franchise_and_character_ai(image_path, franchise_hint=None):
     top_score = candidates[0][2]
 
     if top_score >= AI_CONFIDENCE_HIGH:
-        chosen = [c for c in candidates if c[2] >= AI_CONFIDENCE_HIGH][:MAX_GROUP_CHARACTERS]
+        eligible = [c for c in candidates if c[2] >= AI_CONFIDENCE_HIGH]
+        chosen = _merge_duplicate_candidates(eligible)[:MAX_GROUP_CHARACTERS]
         confidence = "high"
     elif top_score >= AI_CONFIDENCE_MEDIUM:
-        chosen = candidates[:1]
+        eligible = [c for c in candidates if c[2] >= AI_CONFIDENCE_MEDIUM]
+        chosen = _merge_duplicate_candidates(eligible)[:1]
         confidence = "medium"
     else:
-        chosen = candidates[:1]
+        eligible = [c for c in candidates if c[2] >= AI_CHARACTER_THRESHOLD_FLOOR]
+        chosen = _merge_duplicate_candidates(eligible)[:1]
         confidence = "low"
 
-    names = [c[0].title() for c in chosen]
+    names = [c[0] for c in chosen]
 
     if franchise_hint:
         franchise_list = franchise_hint  # unchanged -- metadata already knew it

@@ -561,6 +561,10 @@ def _retry_failed(manifest, row, keys, counts, state):
     return changed
 
 
+def listing_line(items, whole_list):
+    return f"OSHIIRE_LISTING items={int(items)} whole={1 if whole_list else 0}"
+
+
 def walk_saved(manifest, username, counts, full=False):
     """Walk the saved listing newest-first, filing every unknown post.
 
@@ -576,6 +580,8 @@ def walk_saved(manifest, username, counts, full=False):
     state = {"auth_wall_warned": False}
     counts.setdefault("retried", 0)
     counts.setdefault("cleared", 0)
+    counts.setdefault("listed", 0)
+    counts["whole_list"] = False
     if full:
         print("Checking your whole saved list, as asked.")
     elif WALK_MARKER.exists():
@@ -586,14 +592,18 @@ def walk_saved(manifest, username, counts, full=False):
         _mark_walk_unfinished()
     failed = _failed_keys_by_post(manifest) if full else {}
     url = savedlisting.listing_url(username)
+    stopped_early = False
     while url and counts["pages"] < MAX_PAGES:
         if counts["pages"]:
             time.sleep(PAGE_DELAY_S)
-        rows, next_url = _fetch_with_backoff(url)
+        rows, next_url, listed = _fetch_with_backoff(url)
         counts["pages"] += 1
+        counts["listed"] += listed
 
         fresh = [row for row in rows if row["post_id"] not in known]
         if rows and not fresh and not full:
+            if next_url is not None and counts["pages"] < MAX_PAGES:
+                stopped_early = True
             url = None
             break
         changed = bool(fresh)
@@ -613,6 +623,7 @@ def walk_saved(manifest, username, counts, full=False):
     if url:
         print(f"stopped at the {MAX_PAGES}-page limit, further back than Reddit's list "
               "normally goes. Use Backfill for older saves.", file=sys.stderr)
+    counts["whole_list"] = not stopped_early
     _clear_walk_marker()
 
 
@@ -684,7 +695,7 @@ def main():
     STAGING_DIR.mkdir(parents=True, exist_ok=True)
 
     counts = {"downloaded": 0, "skipped": 0, "failed": 0, "pages": 0,
-              "retried": 0, "cleared": 0}
+              "retried": 0, "cleared": 0, "listed": 0, "whole_list": False}
     failure = None
     try:
         walk_saved(manifest, username, counts, full=args.full)
@@ -716,6 +727,7 @@ def main():
         f"gallery_retried={retry_counts['retried']} gallery_expanded={retry_counts['expanded']}"
         f"{_retry_summary(counts)}"
     )
+    print(listing_line(counts["listed"], counts["whole_list"]))
 
 
 if __name__ == "__main__":

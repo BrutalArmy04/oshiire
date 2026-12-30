@@ -114,6 +114,32 @@ class LeftoversTest(unittest.TestCase):
             self.assertIsNone(jobs.parse_leftovers(line), line)
 
 
+class ListingInfoTest(unittest.TestCase):
+    """The structured saved-listing count/whole line ingest emits."""
+
+    def test_ingest_line_round_trips(self):
+        import ingest
+        self.assertEqual(
+            jobs.parse_listing_info(ingest.listing_line(980, True)),
+            {"listing_items": 980, "listing_whole": True},
+        )
+        self.assertEqual(
+            jobs.parse_listing_info(ingest.listing_line(25, False)),
+            {"listing_items": 25, "listing_whole": False},
+        )
+
+    def test_ignores_everything_else(self):
+        for line in (
+            "",
+            "OSHIIRE_LISTING items=10",
+            "OSHIIRE_LISTING items=10 whole=2",
+            "OSHIIRE_LISTING items=-1 whole=1",
+            "x OSHIIRE_LISTING items=10 whole=1",
+            "OSHIIRE_UNSAVE total=10",
+        ):
+            self.assertIsNone(jobs.parse_listing_info(line), line)
+
+
 class ExportUnsaveStepsTest(unittest.TestCase):
     def test_single_read_only_step(self):
         steps = jobs.export_unsave_steps()

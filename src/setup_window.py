@@ -241,7 +241,9 @@ def test_login(username, cookie):
     import redditclient
     import savedlisting
     try:
-        savedlisting.fetch_page(savedlisting.listing_url(name), cookie=cleaned)
+        _rows, _next_url, _listed = savedlisting.fetch_page(
+            savedlisting.listing_url(name), cookie=cleaned
+        )
     except savedlisting.SavedAuthError as exc:
         tail = MSG_TEST_FIX_ONE if exc.logged_in else MSG_TEST_COPY_AGAIN
         return (False, f"{savedlisting.auth_message(exc, name)} {tail}")

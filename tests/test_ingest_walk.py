@@ -72,7 +72,7 @@ class WalkBase(unittest.TestCase):
         for i, page_rows in enumerate(pages):
             nxt = f"https://old.reddit.com/user/{USER}/saved/?count={25 * (i + 1)}&after=x" \
                 if i < len(pages) - 1 else None
-            queue.append((page_rows, nxt))
+            queue.append((page_rows, nxt, len(page_rows)))
         return mock.patch.object(sl, "fetch_page", side_effect=queue)
 
     def walk(self, manifest, full=False, **counts):
@@ -119,9 +119,9 @@ class StopRuleTest(WalkBase):
     def test_page_cap(self):
         with mock.patch.object(ingest, "MAX_PAGES", 2), \
                 mock.patch.object(sl, "fetch_page", side_effect=[
-                    (rows("t3_a"), "https://old.reddit.com/n1"),
-                    (rows("t3_b"), "https://old.reddit.com/n2"),
-                    (rows("t3_c"), None)]) as fetch, \
+                    (rows("t3_a"), "https://old.reddit.com/n1", 1),
+                    (rows("t3_b"), "https://old.reddit.com/n2", 1),
+                    (rows("t3_c"), None, 1)]) as fetch, \
                 contextlib.redirect_stderr(io.StringIO()) as err:
             counts = self.walk({})
         self.assertEqual((fetch.call_count, counts["pages"]), (2, 2))
@@ -155,7 +155,7 @@ class CheckpointTest(WalkBase):
 
     def test_a_failure_on_page_two_keeps_page_one_on_disk(self):
         manifest = {}
-        queue = [(rows("t3_a"), "https://old.reddit.com/n1"),
+        queue = [(rows("t3_a"), "https://old.reddit.com/n1", 1),
                  sl.SavedAuthError("403")]
         with mock.patch.object(sl, "fetch_page", side_effect=queue):
             with self.assertRaises(sl.SavedAuthError):
@@ -168,7 +168,7 @@ class CheckpointTest(WalkBase):
 class FilingTest(WalkBase):
     def file_one(self, listing_row, **patches):
         manifest = {}
-        with mock.patch.object(sl, "fetch_page", return_value=([listing_row], None)):
+        with mock.patch.object(sl, "fetch_page", return_value=([listing_row], None, 1)):
             self.walk(manifest)
         return manifest
 
@@ -257,7 +257,7 @@ class FilingTest(WalkBase):
 class BackoffTest(WalkBase):
     def test_a_429_is_retried_on_backfills_schedule_then_succeeds(self):
         queue = [sl.SavedRateLimited("429"), redditclient.RedditFetchError("timeout"),
-                 (rows("t3_a"), None)]
+                 (rows("t3_a"), None, 1)]
         with mock.patch.object(sl, "fetch_page", side_effect=queue), \
                 contextlib.redirect_stderr(io.StringIO()):
             counts = self.walk({})
@@ -308,13 +308,14 @@ class MainTest(WalkBase):
                 fetch.assert_not_called()
 
     def test_expired_cookie_says_so_saves_progress_and_exits_1(self):
-        code, out, err = self.run_main([(rows("t3_a"), "https://old.reddit.com/n"),
+        code, out, err = self.run_main([(rows("t3_a"), "https://old.reddit.com/n", 1),
                                         sl.SavedAuthError("403", logged_in=False)])
         self.assertEqual(code, 1)
         self.assertIn("cookie has expired", err)
         self.assertIn("Settings -> App", err)
         self.assertNotIn("fake", err + out)             # the cookie is never printed
         self.assertIn("pages=1", out)                   # only pages actually fetched
+        self.assertNotIn("OSHIIRE_LISTING", out)
         self.assertIn("t3_a", manifest_mod.load_manifest())
 
     def test_wrong_account_names_the_username(self):
@@ -324,7 +325,7 @@ class MainTest(WalkBase):
 
     def test_rate_limit_stops_cleanly_with_what_was_saved(self):
         with mock.patch.object(sl, "fetch_page", side_effect=[
-                (rows("t3_a"), "https://old.reddit.com/n")] + [sl.SavedRateLimited("429")] * 5):
+                (rows("t3_a"), "https://old.reddit.com/n", 1)] + [sl.SavedRateLimited("429")] * 5):
             err, out = io.StringIO(), io.StringIO()
             with mock.patch.object(ingest, "load_dotenv"), \
                     mock.patch.object(ingest.runlock, "guard"), \
@@ -334,16 +335,18 @@ class MainTest(WalkBase):
                     ingest.main()
         self.assertEqual(ctx.exception.code, 1)
         self.assertIn("Rate limited, try later", err.getvalue())
+        self.assertNotIn("OSHIIRE_LISTING", out.getvalue())
         self.assertIn("t3_a", manifest_mod.load_manifest())
 
     def test_success_prints_pages_in_the_summary(self):
-        code, out, _ = self.run_main([(rows("t3_a"), None)])
+        code, out, _ = self.run_main([(rows("t3_a"), None, 1)])
         self.assertEqual(code, 0)
         self.assertIn("downloaded=1", out)
         self.assertIn("pages=1", out)
+        self.assertIn("OSHIIRE_LISTING items=1 whole=1", out)
 
     def test_the_old_feed_url_is_not_needed_or_read(self):
-        code, _, _ = self.run_main([(rows("t3_a"), None)],
+        code, _, _ = self.run_main([(rows("t3_a"), None, 1)],
                                    env={"REDDIT_SAVED_FEED_URL": ""})
         self.assertEqual(code, 0)
 
@@ -351,15 +354,16 @@ class MainTest(WalkBase):
         known = {p: {"post_id": p, "status": "approved"} for p in ("t3_a", "t3_b", "t3_c", "t3_d")}
         manifest_mod.save_manifest(known)
         nxt = "https://old.reddit.com/n"
-        code, _, _ = self.run_main([(rows("t3_a"), nxt), (rows("t3_b"), nxt),
+        code, _, _ = self.run_main([(rows("t3_a"), nxt, 1), (rows("t3_b"), nxt, 1),
                                     sl.SavedAuthError("403")], args=["--full"])
         self.assertEqual((code, self.fetch.call_count), (1, 3))
         self.assertTrue(ingest.WALK_MARKER.exists())
 
-        code, out, _ = self.run_main([(rows("t3_a"), nxt), (rows("t3_b"), nxt),
-                                      (rows("t3_c"), nxt), (rows("t3_d"), None)])
+        code, out, _ = self.run_main([(rows("t3_a"), nxt, 1), (rows("t3_b"), nxt, 1),
+                                      (rows("t3_c"), nxt, 1), (rows("t3_d"), None, 1)])
         self.assertEqual((code, self.fetch.call_count), (0, 4))
         self.assertIn("didn't finish", out)
+        self.assertIn("OSHIIRE_LISTING items=4 whole=1", out)
         self.assertFalse(ingest.WALK_MARKER.exists())
 
     def test_full_cannot_be_combined_with_a_triage_mode(self):
@@ -373,8 +377,30 @@ class MainTest(WalkBase):
     def test_the_summary_counts_retried_failures(self):
         manifest_mod.save_manifest({"t3_a": {"post_id": "t3_a", "status": "download_failed",
                                              "reason": "404"}})
-        _, out, _ = self.run_main([(rows("t3_a"), None)], args=["--full"])
+        _, out, _ = self.run_main([(rows("t3_a"), None, 1)], args=["--full"])
         self.assertIn("failed_retried=1 failed_cleared=1", out)
+
+    def test_listing_line_counts_comments_and_distinguishes_whole_vs_partial(self):
+        known = {"t3_a": {"post_id": "t3_a", "status": "approved"}}
+        manifest_mod.save_manifest(known)
+        nxt = "https://old.reddit.com/n"
+        # Normal walk stopping early on page 1 when more pages exist -> whole=0.
+        code, out, _ = self.run_main([(rows("t3_a"), nxt, 25), (rows("t3_b"), None, 25)])
+        self.assertEqual(code, 0)
+        self.assertIn("OSHIIRE_LISTING items=25 whole=0", out)
+
+        # Single page (also last page) with all known posts -> whole=1, counting comments.
+        code, out, _ = self.run_main([(rows("t3_a"), None, 17)])
+        self.assertEqual(code, 0)
+        self.assertIn("OSHIIRE_LISTING items=17 whole=1", out)
+
+        # Page limit reached -> whole=1.
+        with mock.patch.object(ingest, "MAX_PAGES", 2), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code, out, _ = self.run_main([(rows("t3_a"), nxt, 25), (rows("t3_b"), nxt, 25)],
+                                         args=["--full"])
+        self.assertEqual(code, 0)
+        self.assertIn("OSHIIRE_LISTING items=50 whole=1", out)
 
 
 KILLED_WALK = '''
@@ -390,7 +416,7 @@ def fetch(url):
     calls.append(url)
     if len(calls) == 2:
         os._exit(9)
-    return rows, "https://old.reddit.com/n"
+    return rows, "https://old.reddit.com/n", len(rows)
 sl.fetch_page = fetch
 ingest.time.sleep = lambda s: None
 ingest.download_image = lambda url, dest: Path(dest).write_bytes(b"img")
@@ -417,7 +443,7 @@ class InterruptedWalkTest(WalkBase):
             with self.subTest(exc=type(exc).__name__):
                 Path("manifest.json").unlink(missing_ok=True)
                 with mock.patch.object(sl, "fetch_page",
-                                       side_effect=[(rows("t3_a"), self.NEXT), exc]):
+                                       side_effect=[(rows("t3_a"), self.NEXT, 1), exc]):
                     with self.assertRaises(type(exc)):
                         self.walk({})
                 self.assertTrue(ingest.WALK_MARKER.exists())
@@ -462,7 +488,7 @@ class InterruptedWalkTest(WalkBase):
 
         def fetch(url):
             seen.append(ingest.WALK_MARKER.exists())
-            return rows("t3_a"), None
+            return rows("t3_a"), None, 1
 
         with mock.patch.object(sl, "fetch_page", side_effect=fetch):
             self.walk({"t3_a": {"post_id": "t3_a", "status": "approved"}}, full=True)
@@ -487,7 +513,7 @@ class InterruptedWalkTest(WalkBase):
         for full in (False, True):
             with self.subTest(full=full), mock.patch.object(ingest, "MAX_PAGES", 2), \
                     mock.patch.object(sl, "fetch_page", side_effect=[
-                        (rows("t3_a"), self.NEXT), (rows("t3_b"), self.NEXT)]), \
+                        (rows("t3_a"), self.NEXT, 1), (rows("t3_b"), self.NEXT, 1)]), \
                     contextlib.redirect_stderr(io.StringIO()) as err:
                 self.walk({}, full=full)
             self.assertNotIn("run ingest again", err.getvalue())

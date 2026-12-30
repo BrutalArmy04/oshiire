@@ -85,6 +85,7 @@ from imagemeta import (
 from shortname import (
     LAYOUT_PATH,
     ArchiveUnavailable,
+    _normalize_series_name,
     canonicalize_series,
     create_series,
     find_character_alias_match,
@@ -603,6 +604,9 @@ def _join_labels(labels):
     return ", ".join(labels[:-1]) + " and " + labels[-1]
 
 
+LISTING_FULL_HINT_MIN = 950
+
+
 def job_result(job, outcome, counts=None):
     """Pure: (job, outcome, counts) -> JobResult for a finished job page.
 
@@ -656,7 +660,9 @@ def job_result(job, outcome, counts=None):
     if job in ("ingest", "backfill"):
         n = int(counts.get("new_waiting", 0) or 0)
         if n <= 0:
-            if job == "ingest":
+            if (job == "ingest"
+                    and bool(counts.get("listing_whole"))
+                    and int(counts.get("listing_items", 0) or 0) >= LISTING_FULL_HINT_MIN):
                 # Nothing new is the symptom of a full saved listing, so point
                 # Ingest straight at the fix (a "Free up space" button is shown
                 # beside this by _ingest_result_extra).
@@ -664,7 +670,7 @@ def job_result(job, outcome, counts=None):
                     True,
                     "Nothing new to review. If you've saved more than about "
                     "1,000 posts, Reddit stops showing new ones.",
-                    second, None)
+                    second, None, "Free up space")
             return JobResult(True, "Done. Nothing new to review.", second, None)
         img = "image" if n == 1 else "images"
         verb = "is" if n == 1 else "are"
@@ -993,6 +999,18 @@ def _parse_lines(text):
     if text is None:
         return []
     return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _parse_character_lines(text):
+    seen = set()
+    result = []
+    for name in _parse_lines(text):
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(name)
+    return result
 
 
 WALLPAPER_CHOICES = ["none", "pc", "phone", "both"]
@@ -2275,6 +2293,10 @@ def _job_stream(steps, *, run_btn, run_label, back_btn, status_md, log_box,
                 if leftovers is not None:  # File images' second line, not the log
                     job_counts["second_line"] = _leftovers_note(leftovers)
                     continue
+                listing_info = jobs.parse_listing_info(event[1])
+                if listing_info is not None:
+                    job_counts.update(listing_info)
+                    continue
                 plan_row = jobs.parse_plan_row(event[1])
                 if plan_row is not None:  # a Preview filing table row, not the log
                     plan_rows.append(plan_row)
@@ -2362,9 +2384,10 @@ def _ingest_result_extra(outcome, res, whole_list=False):
     new -- a full saved listing is the usual cause. That is exactly the ingest
     success whose job_result offers no next-step button (seal, no next_label)."""
     nothing_new = outcome == "success" and res.seal and not res.next_label
+    show_freeup = nothing_new and res.secondary_label == "Free up space"
     # "Check my whole saved list" too, unless this run already went through all of it.
     return {
-        ingest_freeup_btn: gr.update(elem_classes=[] if nothing_new else ["page-hidden"]),
+        ingest_freeup_btn: gr.update(elem_classes=[] if show_freeup else ["page-hidden"]),
         ingest_whole_btn: gr.update(
             elem_classes=[] if nothing_new and not whole_list else ["page-hidden"]),
     }
@@ -3217,7 +3240,7 @@ def on_character_validation(character_text, franchise_text, crossover_value,
     fires when _render_current sets the boxes on navigation, keeping the line in
     sync without a place in `outputs`."""
     return _character_validation_md(
-        _parse_lines(character_text), _parse_lines(franchise_text),
+        _parse_character_lines(character_text), _parse_lines(franchise_text),
         crossover=bool(crossover_value), same_series_group=bool(same_series_group_value),
         is_oc=bool(oc_value), known_series=bool(known_series_value),
     )
@@ -3238,7 +3261,7 @@ def on_accept(character_text, franchise_text, crossover_value, same_series_group
         return _render_current()
 
     prior = _snapshot(entry)
-    new_characters = _parse_lines(character_text)
+    new_characters = _parse_character_lines(character_text)
     new_franchise = _parse_lines(franchise_text)
     new_crossover = bool(crossover_value)
     new_same_series_group = bool(same_series_group_value)
@@ -3665,11 +3688,27 @@ def _form_intent(selected, key, existing_keys, same, noun):
     if selected and not any(same(selected, k) for k in existing_keys):
         selected = None
     if not selected:
-        clash = next((k for k in existing_keys if key and same(key, k)), None)
+        clash = None
+        if key:
+            if same is same_series_name:
+                target_exact = _normalize_series_name(key)
+                clash = next((k for k in existing_keys if _normalize_series_name(k) == target_exact), None)
+            if clash is None:
+                clash = next((k for k in existing_keys if same(key, k)), None)
         if clash is not None:
             return ("exists", f"“{clash}” already exists — pick it above to edit",
                     "secondary", False)
         return ("new", f"Save new {noun}", "primary", True)
+    if key and same is same_series_name:
+        target_exact = _normalize_series_name(key)
+        if _normalize_series_name(selected) != target_exact:
+            exact_other = next(
+                (k for k in existing_keys if k != selected and _normalize_series_name(k) == target_exact),
+                None,
+            )
+            if exact_other is not None:
+                return ("rename_clash", f"Can't rename — “{exact_other}” already exists",
+                        "secondary", False)
     if not key or same(key, selected):
         return ("update", "Save changes", "primary", True)
     clash = next((k for k in existing_keys
@@ -3708,6 +3747,11 @@ def _resolve_pick(selected, keys, same):
         return ("empty", None)
     if text in keys:
         return ("match", text)
+    if same is same_series_name:
+        target_exact = _normalize_series_name(text)
+        exact = next((k for k in keys if _normalize_series_name(k) == target_exact), None)
+        if exact is not None:
+            return ("match", exact)
     canon = next((k for k in keys if same(text, k)), None)
     if canon is not None:
         return ("match", canon)
@@ -4474,6 +4518,10 @@ def _series_promotion_scan(manifest, layout, code, shortname_entries, series_ali
 def _series_code_for(full_name, entries):
     """The shortname code decoding `full_name`, or None. Identity is the full
     name (same_series_name), the same rule the Shortnames settings panel uses."""
+    target_exact = _normalize_series_name(full_name)
+    for code, full in entries:
+        if _normalize_series_name(full) == target_exact:
+            return code
     for code, full in entries:
         if same_series_name(full, full_name):
             return code
@@ -4748,11 +4796,12 @@ def on_fa_save(key_text, folder_text, is_null, selected, shown_label=None):
     if renamed_from:
         remove_franchise_alias(renamed_from, layout)
     save_franchise_alias(key, folder, layout)
+    stored_key = lookup_ci(_fa_table(), key)[0] or key
 
     shown = "`null` (no folder yet)" if folder is None else f"→ **{folder}**"
-    action = (f"Renamed **{renamed_from}** → **{key}**" if renamed_from
-              else f"Saved **{key}**")
-    return _fa_render(selected=key, status=f"✅ {action} {shown}.")
+    action = (f"Renamed **{renamed_from}** → **{stored_key}**" if renamed_from
+              else f"Saved **{stored_key}**")
+    return _fa_render(selected=stored_key, status=f"✅ {action} {shown}.")
 
 
 def on_fa_delete(selected):
@@ -4972,10 +5021,11 @@ def on_sa_save(key_text, canonical_text, selected, shown_label=None):
     renamed_from = selected if intent == "rename" else None
     if renamed_from:
         remove_series_alias(renamed_from)
-    save_series_alias(key, canonical)
+    saved_aliases = save_series_alias(key, canonical)
     _refresh_series_aliases()
-    action = (f"Renamed **{renamed_from}** → **{key}**" if renamed_from else f"Saved **{key}**")
-    return _sa_render(selected=key, status=f"✅ {action} → **{canonical}**.")
+    stored_key = lookup_ci(saved_aliases, key)[0] or key
+    action = (f"Renamed **{renamed_from}** → **{stored_key}**" if renamed_from else f"Saved **{stored_key}**")
+    return _sa_render(selected=stored_key, status=f"✅ {action} → **{canonical}**.")
 
 
 def on_sa_delete(selected):
@@ -5008,7 +5058,12 @@ def _sn_entries():
 
 
 def _sn_find(full_name):
-    for code, full in _sn_entries():
+    entries = _sn_entries()
+    target_exact = _normalize_series_name(full_name)
+    for code, full in entries:
+        if _normalize_series_name(full) == target_exact:
+            return code, full
+    for code, full in entries:
         if same_series_name(full, full_name):
             return code, full
     return None
@@ -5094,8 +5149,10 @@ def on_sn_save(code_text, full_text, selected, shown_label=None):
     if not verify_shortname_entry(path, code, full):
         return _sn_render(selected=full,
                           status="⚠️ The save didn't persist to disk — check the shortname file path.")
+    found = _sn_find(full)
+    stored_full = found[1] if found else full
     action = (f"Renamed “{renamed_from}” → " if renamed_from else "Saved ")
-    return _sn_render(selected=full, status=f"✅ {action}**{code} = {full}**.")
+    return _sn_render(selected=stored_full, status=f"✅ {action}**{code} = {stored_full}**.")
 
 
 def on_sn_delete(selected):

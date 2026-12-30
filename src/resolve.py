@@ -41,6 +41,7 @@ from shortname import (
     remove_empty_folders,
     remove_franchise_alias,
     save_character_alias,
+    save_franchise_alias,
     save_layout,
     load_shortname_map,
     load_series_aliases,
@@ -607,13 +608,14 @@ def on_learn_save():
     pending_alias = None
 
     def change(entry):
-        prior = series_aliases.get(variant.strip())
+        existing_key, prior = lookup_ci(series_aliases, variant)
+        stored_key = existing_key if existing_key is not None else variant.strip()
         saved = save_series_alias(variant, canonical)
         series_aliases.clear()
         series_aliases.update(saved)
         _drop_null_alias(variant, canonical)
-        return [{"op": "series_alias", "variant": variant.strip(),
-                 "canonical": saved[variant.strip()], "prior": prior}]
+        return [{"op": "series_alias", "variant": stored_key,
+                 "canonical": saved[stored_key], "prior": prior}]
 
     return _apply(row, "series_aliases", change)
 
@@ -652,8 +654,7 @@ def on_map_existing_folder(selected_folder):
         return _render_current("This entry has no franchise tag to alias.")
 
     def change(entry):
-        layout.setdefault("franchise_aliases", {})[tag] = selected_folder
-        save_layout(layout)
+        save_franchise_alias(tag, selected_folder, layout)
 
     return _apply(row, "layout", change)
 
@@ -671,8 +672,9 @@ def on_create_new_folder(new_name, style):
         return _render_current(problem)
     if style == "shortname":
         return _render_current("Pick 'flat' or 'nested', or use the shortname box below instead.")
-    if new_name in layout.get("franchises", {}):
-        return _render_current(f"'{new_name}' already exists in layout.json -- use 'map to existing folder' instead.")
+    existing_folder, _ = lookup_ci(layout.get("franchises", {}), new_name)
+    if existing_folder is not None:
+        return _render_current(f"'{existing_folder}' already exists in layout.json -- use 'map to existing folder' instead.")
 
     tag = (row["entry"].get("franchise") or [None])[0]
 
@@ -681,9 +683,10 @@ def on_create_new_folder(new_name, style):
         if style == "nested":
             franchise_def["characters"] = []
         layout.setdefault("franchises", {})[new_name] = franchise_def
-        if tag and tag != new_name:
-            layout.setdefault("franchise_aliases", {})[tag] = new_name
-        save_layout(layout)
+        if tag and not same_series_name(tag, new_name):
+            save_franchise_alias(tag, new_name, layout)
+        else:
+            save_layout(layout)
 
     return _apply(row, "layout", change, folder=new_name)
 

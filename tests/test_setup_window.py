@@ -312,16 +312,16 @@ class LoginTestTest(unittest.TestCase):
 
     def test_logged_in_does_not_read_as_a_total(self):
         """Page 1 only is fetched, so the message must not state a number of saves."""
-        ok, message, fetch = self._run(result=([{}, {}, {}], None))
+        ok, message, fetch = self._run(result=([{}, {}, {}], None, 3))
         self.assertEqual((ok, message), (True, "Logged in. Your saved list loads."))
         self.assertFalse(any(ch.isdigit() for ch in message))
         fetch.assert_called_once_with("https://old.reddit.com/user/some_user/saved/", cookie=COOKIE)
 
     def test_an_empty_saved_list_is_still_logged_in(self):
-        self.assertEqual(self._run(result=([], None))[1], "Logged in. Your saved list loads.")
+        self.assertEqual(self._run(result=([], None, 0))[1], "Logged in. Your saved list loads.")
 
     def test_the_cookie_is_cleaned_before_it_is_used(self):
-        _, _, fetch = self._run(result=([], None), cookie=f'"Cookie: {COOKIE}"')
+        _, _, fetch = self._run(result=([], None, 0), cookie=f'"Cookie: {COOKIE}"')
         self.assertEqual(fetch.call_args.kwargs["cookie"], COOKIE)
 
     def test_expired_cookie(self):

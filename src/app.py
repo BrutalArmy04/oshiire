@@ -50,6 +50,8 @@ APP_PY = (datahome.CODE_DIR / "app.py").resolve()
 # instance may predate the PID/port record): 7860 plus the next few.
 _QUICK_POLL_S = 2.0
 _PORT_POLL_S = 30.0
+_POLL_INTERVAL_S = 0.5
+_LOCK_CHECK_INTERVAL_S = 3.0
 _PROBE_PORTS = range(7860, 7865)
 _STOP_LOCK_WAIT_S = 5.0
 
@@ -213,6 +215,57 @@ _STARTING_HTML = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <body><div class="title">Starting…</div>
 <div class="note">Oshiire is already running — reconnecting.</div></body></html>"""
 
+_CONFIRM_SCRIPT = """\
+  <script>
+    function showConfirm(){
+      document.getElementById('confirm').hidden=false;
+      if (window.pywebview && pywebview.api && pywebview.api.set_confirm_open) {
+        pywebview.api.set_confirm_open(true);
+      }
+    }
+    function hideConfirm(){
+      document.getElementById('confirm').hidden=true;
+      if (window.pywebview && pywebview.api && pywebview.api.set_confirm_open) {
+        pywebview.api.set_confirm_open(false);
+      }
+    }
+  </script>"""
+
+
+def _still_starting_html() -> str:
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oshiire</title><style>{_ALREADY_RUNNING_CSS}</style></head>
+<body>
+  <div class="title">Oshiire is still starting…</div>
+  <div class="note">This can take a few minutes after a large download.</div>
+  <div class="row">
+    <button class="secondary" onclick="showConfirm()">Stop it and start fresh</button>
+  </div>
+  <div id="confirm" class="confirm" hidden>
+    <div class="warn">If a job is running it will be stopped part-way; nothing is
+      lost that was already saved.</div>
+    <div class="row">
+      <button class="stop" onclick="pywebview.api.stop_it()">Stop</button>
+      <button class="secondary" onclick="hideConfirm()">Cancel</button>
+    </div>
+  </div>
+{_CONFIRM_SCRIPT}
+</body></html>"""
+
+
+def _exited_before_ready_html() -> str:
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oshiire</title><style>{_ALREADY_RUNNING_CSS}</style></head>
+<body>
+  <div class="title">Oshiire closed before it was ready.</div>
+  <div class="note">Please open Oshiire again.</div>
+  <div class="row">
+    <button class="primary" onclick="pywebview.api.close_window()">Close</button>
+  </div>
+</body></html>"""
+
 
 def _already_running_html(can_open: bool) -> str:
     """The window body: a title, an 'Open it' button (disabled with a note when
@@ -244,10 +297,7 @@ def _already_running_html(can_open: bool) -> str:
       <button class="secondary" onclick="hideConfirm()">Cancel</button>
     </div>
   </div>
-  <script>
-    function showConfirm(){{document.getElementById('confirm').hidden=false;}}
-    function hideConfirm(){{document.getElementById('confirm').hidden=true;}}
-  </script>
+{_CONFIRM_SCRIPT}
 </body></html>"""
 
 
@@ -258,14 +308,43 @@ class _AlreadyRunningApi:
     def __init__(self):
         self.window = None     # set to the created window right after creation
         self.result = None     # "open" | "open_handled" | "stop" | None
+        self.cond = threading.Condition()
+        self.closed = False
+        self.confirm_open = False
 
     def open_it(self):
-        self.result = "open"
+        with self.cond:
+            if self.closed:
+                return
+            self.result = "open"
+            self.closed = True
+            self.cond.notify_all()
         self._close()
 
     def stop_it(self):
-        self.result = "stop"
+        with self.cond:
+            if self.closed:
+                return
+            self.result = "stop"
+            self.closed = True
+            self.cond.notify_all()
         self._close()
+
+    def close_window(self):
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+        self._close()
+
+    def set_confirm_open(self, is_open):
+        with self.cond:
+            self.confirm_open = bool(is_open)
+            self.cond.notify_all()
+
+    def mark_closed(self):
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
 
     def _close(self):
         if self.window is not None:
@@ -275,7 +354,22 @@ class _AlreadyRunningApi:
                 pass
 
 
-def _show_already_running(mode, port, remaining_poll):
+def _first_instance_still_running():
+    """True while another process holds the single-instance lock. Releases the
+    lock straight away if it was free."""
+    handle = acquire_single_instance()
+    if handle is None:
+        return True
+    try:
+        handle.close()
+    except Exception:
+        pass
+    return False
+
+
+def _show_already_running(mode, port, remaining_poll, *,
+                          poll_interval=_POLL_INTERVAL_S,
+                          lock_check_interval=_LOCK_CHECK_INTERVAL_S):
     """Show the one 'already running' window and return (action, port):
       ("open", port)   -- open a tab at `port`
       ("open_handled", None) -- a tab was already opened (from the poll thread)
@@ -297,28 +391,119 @@ def _show_already_running(mode, port, remaining_poll):
     window = webview.create_window("Oshiire", html=html, width=480, height=260, js_api=api)
     api.window = window
 
-    def finish_poll():
-        found = _wait_for_recorded_port(timeout=remaining_poll, interval=0.5)
-        open_port = _discover_oshiire_port(found if found is not None else state["port"])
-        state["port"] = open_port
-        if open_port is not None and mode == "browser":
+    def _on_window_close():
+        api.mark_closed()
+        return True
+
+    try:
+        window.events.closing += _on_window_close
+        window.events.closed += api.mark_closed
+    except Exception:
+        pass
+
+    def _wait_confirm_clear():
+        with api.cond:
+            while api.confirm_open and not api.closed:
+                api.cond.wait(timeout=poll_interval)
+            return not api.closed
+
+    def _sleep_cancelable(seconds):
+        with api.cond:
+            if api.closed:
+                return False
+            api.cond.wait(timeout=seconds)
+            return not api.closed
+
+    def _deliver_port(open_port):
+        with api.cond:
+            while api.confirm_open and not api.closed:
+                api.cond.wait(timeout=poll_interval)
+            if api.closed:
+                return
+            state["port"] = open_port
+            if mode == "browser":
+                api.result = "open_handled"
+                api.closed = True
+                api.cond.notify_all()
+                open_in_browser = True
+            else:
+                open_in_browser = False
+        if open_in_browser:
             import webbrowser
             webbrowser.open(_themed_url(open_port))
-            api.result = "open_handled"
             try:
                 window.destroy()
             except Exception:
                 pass
+        else:
+            try:
+                window.load_html(_already_running_html(can_open=True))
+            except Exception:
+                pass
+
+    def _deliver_exited():
+        if not _wait_confirm_clear():
             return
         try:
-            window.load_html(_already_running_html(can_open=open_port is not None))
+            window.load_html(_exited_before_ready_html())
         except Exception:
             pass
 
+    def finish_poll():
+        started = time.monotonic()
+        slow_deadline = started + max(0.0, remaining_poll)
+        next_lock_check = started + lock_check_interval
+        probed_legacy = False
+        showed_slow = False
+
+        while True:
+            with api.cond:
+                if api.closed:
+                    return
+
+            found = read_recorded_port()
+            if found is not None:
+                _deliver_port(found)
+                return
+
+            now = time.monotonic()
+            if now >= next_lock_check:
+                next_lock_check = now + lock_check_interval
+                if not _first_instance_still_running():
+                    _deliver_exited()
+                    return
+
+            if not probed_legacy and now >= slow_deadline:
+                probed_legacy = True
+                legacy_port = _discover_oshiire_port(None)
+                if legacy_port is not None:
+                    _deliver_port(legacy_port)
+                    return
+                if not _first_instance_still_running():
+                    _deliver_exited()
+                    return
+                next_lock_check = time.monotonic() + lock_check_interval
+                if not showed_slow:
+                    if not _wait_confirm_clear():
+                        return
+                    showed_slow = True
+                    try:
+                        window.load_html(_still_starting_html())
+                    except Exception:
+                        pass
+
+            if not _sleep_cancelable(poll_interval):
+                return
+
+    poll_thread = None
     if port is None:
-        threading.Thread(target=finish_poll, daemon=True).start()
+        poll_thread = threading.Thread(target=finish_poll, daemon=True)
+        poll_thread.start()
 
     webview.start()
+    api.mark_closed()
+    if poll_thread is not None:
+        poll_thread.join(timeout=2.0)
 
     if api.result == "open_handled":
         return ("open_handled", None)
@@ -407,6 +592,76 @@ def _powershell_cmdline(pid):
         return value.split()
 
 
+def _ancestor_pids(parent_map):
+    """Our own PID plus our parent and any further ancestors reachable in
+    `parent_map` ({pid: ppid}), so a scan never picks ourselves or a launcher
+    parent process."""
+    own = os.getpid()
+    excluded = {own}
+    try:
+        ppid = os.getppid()
+    except Exception:
+        ppid = None
+    if ppid and ppid > 0:
+        excluded.add(ppid)
+    for start in (own, ppid):
+        cur = start
+        while cur and cur in parent_map:
+            nxt = parent_map[cur]
+            if not nxt or nxt <= 0 or nxt in excluded:
+                break
+            excluded.add(nxt)
+            cur = nxt
+    return excluded
+
+
+def _parse_wmi_datetime(value):
+    """Convert a WMI CreationDate (YYYYMMDDHHMMSS.ffffff+ZZZ) to UTC epoch
+    seconds for chronological comparison, or float('inf') if unparseable."""
+    text = (value or "").strip()
+    if len(text) < 14 or not text[:14].isdigit():
+        return float("inf")
+    from datetime import datetime, timedelta, timezone
+    try:
+        dt = datetime.strptime(text[:14], "%Y%m%d%H%M%S")
+        frac = 0
+        rest = text[14:]
+        if rest.startswith("."):
+            digits = []
+            i = 1
+            while i < len(rest) and rest[i].isdigit():
+                digits.append(rest[i])
+                i += 1
+            if digits:
+                frac = int("".join(digits[:6]).ljust(6, "0"))
+            rest = rest[i:]
+        dt = dt.replace(microsecond=frac)
+        if rest and rest[0] in "+-" and rest[1:].isdigit():
+            sign = 1 if rest[0] == "+" else -1
+            offset = timezone(timedelta(minutes=sign * int(rest[1:])))
+            return dt.replace(tzinfo=offset).timestamp()
+        return dt.replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return float("inf")
+
+
+def _parse_iso_datetime(value):
+    """Convert an ISO-8601 timestamp string to epoch seconds, or float('inf')."""
+    text = (value or "").strip()
+    if not text:
+        return float("inf")
+    from datetime import datetime, timezone
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return float("inf")
+
+
 def _powershell_scan():
     """Scan python/pythonw processes via PowerShell's CIM, returning the PID of
     the first whose command line runs this repo's app.py, or None. Each process
@@ -415,27 +670,44 @@ def _powershell_scan():
         ["powershell", "-NoProfile", "-NonInteractive", "-Command",
          "Get-CimInstance Win32_Process -Filter "
          "\"Name='python.exe' or Name='pythonw.exe'\" | "
-         "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"],
+         "ForEach-Object { "
+         "$c = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '' }; "
+         "\"$($_.ProcessId)|$($_.ParentProcessId)|$c|$($_.CommandLine)\" }"],
         timeout=20,
     )
     if not out:
         return None
-    for line in out.splitlines():
+    parent_map = {}
+    candidates = []
+    for order, line in enumerate(out.splitlines()):
         line = line.strip()
         if "|" not in line:
             continue
-        pid_text, _, value = line.partition("|")
+        parts = line.split("|", 3)
         try:
-            pid = int(pid_text.strip())
+            pid = int(parts[0].strip())
         except ValueError:
             continue
+        if len(parts) == 4 and parts[1].strip().lstrip("-").isdigit():
+            ppid = int(parts[1].strip())
+            created = _parse_iso_datetime(parts[2])
+            value = parts[3]
+            parent_map[pid] = ppid
+        else:
+            created = float("inf")
+            value = line.partition("|")[2]
         try:
             cmdline = shlex.split(value, posix=False) if value else []
         except ValueError:
             cmdline = value.split()
         if _cmdline_runs_our_app(cmdline):
-            return pid
-    return None
+            candidates.append((created, order, pid))
+    excluded = _ancestor_pids(parent_map)
+    eligible = [c for c in candidates if c[2] not in excluded]
+    if not eligible:
+        return None
+    eligible.sort()
+    return eligible[0][2]
 
 
 def _wmic_cmdline(pid):
@@ -507,31 +779,56 @@ def _wmic_scan():
     out = _run_capture(
         ["wmic", "process", "where",
          "name='python.exe' or name='pythonw.exe'",
-         "get", "processid,commandline", "/format:list"],
+         "get", "processid,parentprocessid,creationdate,commandline", "/format:list"],
         timeout=15,
     )
     if not out:
         return None
-    cmdline = None
-    for line in out.splitlines():
-        line = line.strip()
-        if line.lower().startswith("commandline="):
-            value = line.split("=", 1)[1].strip()
-            try:
-                cmdline = shlex.split(value, posix=False) if value else []
-            except ValueError:
-                cmdline = value.split()
-        elif line.lower().startswith("processid="):
-            pid_text = line.split("=", 1)[1].strip()
-            try:
-                pid = int(pid_text)
-            except ValueError:
-                cmdline = None
-                continue
-            if cmdline is not None and _cmdline_runs_our_app(cmdline):
-                return pid
-            cmdline = None
-    return None
+    records = []
+    current = {}
+    for raw_line in out.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current:
+                records.append(current)
+                current = {}
+            continue
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key_l = key.strip().lower()
+        if key_l in current:
+            records.append(current)
+            current = {}
+        current[key_l] = value.strip()
+    if current:
+        records.append(current)
+
+    parent_map = {}
+    candidates = []
+    for order, rec in enumerate(records):
+        pid_text = rec.get("processid", "")
+        try:
+            pid = int(pid_text)
+        except ValueError:
+            continue
+        ppid_text = rec.get("parentprocessid", "")
+        if ppid_text.lstrip("-").isdigit():
+            parent_map[pid] = int(ppid_text)
+        value = rec.get("commandline", "")
+        try:
+            cmdline = shlex.split(value, posix=False) if value else []
+        except ValueError:
+            cmdline = value.split()
+        if _cmdline_runs_our_app(cmdline):
+            created = _parse_wmi_datetime(rec.get("creationdate", ""))
+            candidates.append((created, order, pid))
+    excluded = _ancestor_pids(parent_map)
+    eligible = [c for c in candidates if c[2] not in excluded]
+    if not eligible:
+        return None
+    eligible.sort()
+    return eligible[0][2]
 
 
 def _scan_for_holder_pid():
@@ -542,16 +839,36 @@ def _scan_for_holder_pid():
     None if nothing matches (or no backend is available)."""
     ps = _psutil()
     if ps is not None:
-        for proc in ps.process_iter(["name", "cmdline", "cwd"]):
+        parent_map = {}
+        excluded = set()
+        try:
+            for parent in ps.Process(os.getpid()).parents():
+                excluded.add(parent.pid)
+        except Exception:
+            pass
+        candidates = []
+        for order, proc in enumerate(ps.process_iter(
+            ["name", "cmdline", "cwd", "ppid", "create_time"]
+        )):
             try:
+                ppid = proc.info.get("ppid")
+                if isinstance(ppid, int) and ppid > 0:
+                    parent_map[proc.pid] = ppid
                 name = (proc.info.get("name") or "").lower()
                 if name not in _PY_NAMES:
                     continue
                 if _cmdline_runs_our_app(proc.info.get("cmdline"), proc.info.get("cwd")):
-                    return proc.pid
+                    ct = proc.info.get("create_time")
+                    created = float(ct) if isinstance(ct, (int, float)) else float("inf")
+                    candidates.append((created, order, proc.pid))
             except Exception:
                 continue
-        return None
+        excluded |= _ancestor_pids(parent_map)
+        eligible = [c for c in candidates if c[2] not in excluded]
+        if not eligible:
+            return None
+        eligible.sort()
+        return eligible[0][2]
     if sys.platform == "win32":
         pid = _powershell_scan()
         if pid is None:
@@ -565,7 +882,7 @@ def _find_holder_pid(lock_pid):
     recorded PID, but only after verifying its command line really runs this
     repo's app.py (a bare PID can be recycled). If the lock had no PID (old
     format) or it didn't verify, scan for the process instead."""
-    if lock_pid is not None and _pid_runs_our_app(lock_pid):
+    if lock_pid is not None and lock_pid != os.getpid() and _pid_runs_our_app(lock_pid):
         return lock_pid
     return _scan_for_holder_pid()
 
@@ -711,7 +1028,8 @@ def _handle_already_running(mode):
         webbrowser.open(_themed_url(open_port))
         return
     if action == "stop":
-        _stop_and_restart(lock_pid)
+        latest_pid = read_lock_info()[1]
+        _stop_and_restart(latest_pid if latest_pid is not None else lock_pid)
 
 
 # --------------------------------------------------------------------------- #
