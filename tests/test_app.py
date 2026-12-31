@@ -313,6 +313,22 @@ class StartupRaceTest(unittest.TestCase):
         finally:
             os.chdir(prev_cwd)
 
+    def test_second_launch_opens_a_tab_only_when_the_first_copy_will_not(self):
+        # (port on the first read, "opens its own tab", mode) -> tabs opened
+        for first, opens_tab, mode, tabs in (
+                (None, True, "browser", 0), (None, False, "browser", 1), (None, None, "browser", 1),
+                (7861, True, "browser", 1), (7861, None, "browser", 1)):
+            with self.subTest(first=first, opens_tab=opens_tab), \
+                 mock.patch.object(app, "read_lock_info", return_value=(first, 42)), \
+                 mock.patch.object(app, "read_opens_tab", return_value=opens_tab), \
+                 mock.patch.object(app, "_wait_for_recorded_port", return_value=7861), \
+                 mock.patch.object(app, "_show_already_running") as show, \
+                 mock.patch.object(app.settings, "theme", return_value="system"), \
+                 mock.patch("webbrowser.open") as wopen:
+                app._handle_already_running(mode)
+                self.assertEqual(wopen.call_count, tabs)
+                show.assert_not_called()
+
     def test_second_launch_browser_timeout_shows_window(self):
         prev_cwd = os.getcwd()
         try:

@@ -114,7 +114,18 @@ configs against the cwd. Modules:
   file. No gradio import.
 - `instance.py` — the single-instance lock, and it records the bound server port
   in `data/oshiire.lock` (locked byte beyond EOF so a second process can read the
-  port while the lock is held).
+  port while the lock is held). The file is `port pid`, plus `tab`/`no-tab` for
+  whether that copy opens its own browser tab (absent in older files).
+- `mdsafe.py` — `md_text` / `md_code` / `permalink_md`. EVERY value from Reddit or
+  a settings file goes through one of them where a `gr.Markdown` message is built,
+  never on the finished message, a textbox, a stored value or `gr.HTML`.
+- `webguard.py` — the ASGI middleware every `demo.launch` gets through
+  `app_kwargs`: local Hosts only, no foreign Origin, non-media files as downloads.
+- `imagefetch.py` — the ONLY way an image is downloaded (`download_image`): public
+  addresses only, the size limit, and the "is it an image" check.
+- `posturls.py` (post ids and image extensions), `logstream.py` (redaction, and the
+  redacting stream behind `data/oshiire.log`), `notelemetry.py` (import it before
+  gradio, huggingface_hub or imgutils).
 - `assets/fonts/` — bundled web fonts, served via `gr.set_static_paths`; the UI
   is all local, no remote font host.
 - Pages stay mounted and are shown/hidden with the `.page-hidden` CSS class, not
@@ -329,6 +340,9 @@ built in Slice 0, extended by later slices:
 - `rejected_at` — when Review rejected it (UTC, ISO). Decides when the kept file
   expires; Undo removes it. Absent on rejects from before it existed and from other
   tools. `local_path` still points into `staging/`.
+- `not_image_tries` — on a `download_failed` entry, how many times its link
+  returned something that isn't a usable image. At `ingest.MAX_NOT_IMAGE_TRIES`
+  a full walk stops trying it. Absent otherwise.
 - `skip_reason` — why an entry was auto-`skipped` at ingest. Null otherwise.
   Distinct from `reason`, which is used only for `download_failed`/`error`
   entries — the two fields are never interchangeable.

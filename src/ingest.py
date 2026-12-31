@@ -23,7 +23,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from dotenv import load_dotenv
@@ -32,13 +32,14 @@ import fsutil
 import redditclient
 import runlock
 import savedlisting
+from imagefetch import download_image
 from manifest import load_manifest, save_manifest
 from postpage import GalleryParseError, gallery_images, image_url as media_url
+from posturls import image_extension, is_post_id
 from tag import run_tagging
 from useragent import (
     RedditAuthWall,
     build_headers,
-    build_user_agent,
     is_login_wall,
 )
 
@@ -56,28 +57,21 @@ RETRYABLE_SKIP_REASONS = {
 }
 
 
-def download_image(url, dest_path):
-    resp = requests.get(
-        url, headers={"User-Agent": build_user_agent()}, stream=True, timeout=30
-    )
-    resp.raise_for_status()
-    with dest_path.open("wb") as f:
-        for chunk in resp.iter_content(chunk_size=8192):
-            f.write(chunk)
-
-
 def _force_old_reddit_host(permalink):
     """Rewrite a permalink onto old.reddit.com, whatever host it arrived on.
 
-    Not the mirror image of _normalize_feed_host: the gallery-tile markup
+    The gallery-tile markup
     GALLERY_TILE_RE matches exists ONLY in old.reddit's server-rendered HTML.
     www.reddit.com returns a JS shell with no tiles, which would parse as a
     confirmed-empty gallery -- a wrong answer that looks like a right one."""
-    parts = urlsplit(permalink)
-    if not parts.netloc:
-        return permalink
-    netloc = "old.reddit.com" + (f":{parts.port}" if parts.port else "")
-    return urlunsplit(parts._replace(netloc=netloc))
+    try:
+        parts = urlsplit(permalink or "")
+    except ValueError:
+        return ""  # redditclient.get refuses it, which is a retryable failure
+    if not parts.path.strip("/"):
+        return ""
+    return urlunsplit(("https", "old.reddit.com", "/" + parts.path.lstrip("/"),
+                       parts.query, parts.fragment))
 
 
 def _bare_id(permalink):
@@ -119,6 +113,25 @@ def fetch_gallery_images(permalink):
     return gallery_images(resp.text, _bare_id(permalink))
 
 
+def _download_failure(exc):
+    """The fields a failed download records. `not_image_tries` counts only answers
+    that were not a usable image: a network error says nothing about the link."""
+    fields = {"status": "download_failed", "reason": str(exc)}
+    if getattr(exc, "permanent", False):
+        fields["not_image_tries"] = 1
+    return fields
+
+
+def _note_another_failure(entry, reason, not_image):
+    """A retry failed again: keep the entry, update its reason and its count."""
+    entry["reason"] = reason
+    if not_image:
+        entry["not_image_tries"] = entry.get("not_image_tries", 0) + 1
+        if entry["not_image_tries"] >= MAX_NOT_IMAGE_TRIES:
+            print(f"{entry.get('post_id')}: still not an image after {MAX_NOT_IMAGE_TRIES} "
+                  "tries; it won't be downloaded again.", file=sys.stderr)
+
+
 def _build_gallery_entries(post_id, title, subreddit, permalink, fetched_at, images):
     """Downloads each (media_id, ext) in `images` (1-based gallery order) and
     returns {gallery_key: entry} to merge into the manifest. Shared by the
@@ -129,7 +142,7 @@ def _build_gallery_entries(post_id, title, subreddit, permalink, fetched_at, ima
     for index, (media_id, ext) in enumerate(images, start=1):
         key = f"{post_id}_{index}"
         image_url = media_url(media_id, ext)
-        local_path = STAGING_DIR / f"{post_id}_{index}{ext}"
+        local_path = STAGING_DIR / f"{post_id}_{index}{image_extension(image_url)}"
         base = {
             "post_id": post_id,
             "title": title,
@@ -141,8 +154,7 @@ def _build_gallery_entries(post_id, title, subreddit, permalink, fetched_at, ima
         try:
             download_image(image_url, local_path)
         except requests.RequestException as exc:
-            entries[key] = {**base, "image_url": image_url,
-                            "status": "download_failed", "reason": str(exc)}
+            entries[key] = {**base, "image_url": image_url, **_download_failure(exc)}
             continue
         entries[key] = {
             **base,
@@ -323,6 +335,9 @@ def retry_skipped(manifest, keys) -> None:
 PAGE_DELAY_S = 3
 MAX_PAGES = 45
 RATE_LIMIT_BACKOFF = [30, 60, 120, 240]  # seconds, as backfill's
+# A link that keeps answering with something that isn't an image settles after as
+# many tries as a listing page gets.
+MAX_NOT_IMAGE_TRIES = len(RATE_LIMIT_BACKOFF) + 1
 
 # Exists while a walk has work it has not finished; see walk_saved. Only its
 # presence matters, the start time inside is for a person reading it.
@@ -424,13 +439,11 @@ def ingest_row(manifest, row, counts, state):
         elif kind == "gallery":
             _ingest_gallery(manifest, row, fetched_at, counts, state)
         else:
-            ext = Path(urlparse(image_url).path).suffix or ".jpg"
-            local_path = STAGING_DIR / f"{post_id}{ext}"
+            local_path = STAGING_DIR / f"{post_id}{image_extension(image_url)}"
             try:
                 download_image(image_url, local_path)
             except requests.RequestException as exc:
-                manifest[post_id] = _stub(row, fetched_at, status="download_failed",
-                                          reason=str(exc))
+                manifest[post_id] = _stub(row, fetched_at, **_download_failure(exc))
                 counts["failed"] += 1
             else:
                 manifest[post_id] = _stub(row, fetched_at, image_url=image_url,
@@ -493,7 +506,8 @@ def _failed_keys_by_post(manifest):
     """{post_id: [manifest keys]} for every entry a full walk should try again."""
     failed = {}
     for key, entry in manifest.items():
-        if entry.get("status") in FAILED_STATUSES:
+        if (entry.get("status") in FAILED_STATUSES
+                and entry.get("not_image_tries", 0) < MAX_NOT_IMAGE_TRIES):
             failed.setdefault(entry.get("post_id"), []).append(key)
     return failed
 
@@ -508,14 +522,15 @@ def _retry_failed_image(entry, key, counts):
               "so it can't be retried; left as it is.", file=sys.stderr)
         return False
     counts["retried"] += 1
-    local_path = STAGING_DIR / f"{key}{Path(urlparse(image_url).path).suffix or '.jpg'}"
+    local_path = STAGING_DIR / f"{key}{image_extension(image_url)}"
     try:
         download_image(image_url, local_path)
     except Exception as exc:
         print(f"retry failed for {key}: {exc}", file=sys.stderr)
-        entry["reason"] = str(exc)
+        _note_another_failure(entry, str(exc), getattr(exc, "permanent", False))
         return True
     entry.pop("reason", None)
+    entry.pop("not_image_tries", None)
     entry.update(local_path=str(local_path), status="pending_review",
                  fetched_at=datetime.now(timezone.utc).isoformat())
     counts["cleared"] += 1
@@ -538,7 +553,7 @@ def _refile_failed_post(manifest, row, counts, state):
             or result.get("skip_reason") in RETRYABLE_SKIP_REASONS):
         reason = result.get("reason") or result.get("skip_reason") or ""
         print(f"retry failed for {post_id}: {reason}", file=sys.stderr)
-        manifest[post_id]["reason"] = reason
+        _note_another_failure(manifest[post_id], reason, "not_image_tries" in result)
         return
 
     if result is None:  # it was a gallery: per-image entries replace the one
@@ -559,6 +574,18 @@ def _retry_failed(manifest, row, keys, counts, state):
             _refile_failed_post(manifest, row, counts, state)
             changed = True
     return changed
+
+
+def _usable_rows(rows):
+    """The rows whose post id is safe to use in a path; the others are reported."""
+    usable = []
+    for row in rows:
+        if is_post_id(row["post_id"]):
+            usable.append(row)
+        else:
+            print(f"skipped a saved post with an invalid id: {row['post_id'][:60]!r}",
+                  file=sys.stderr)
+    return usable
 
 
 def listing_line(items, whole_list):
@@ -599,6 +626,7 @@ def walk_saved(manifest, username, counts, full=False):
         rows, next_url, listed = _fetch_with_backoff(url)
         counts["pages"] += 1
         counts["listed"] += listed
+        rows = _usable_rows(rows)
 
         fresh = [row for row in rows if row["post_id"] not in known]
         if rows and not fresh and not full:

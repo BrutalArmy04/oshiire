@@ -47,14 +47,21 @@ def acquire_single_instance(path=DEFAULT_LOCK_PATH):
     return handle
 
 
-def record_port(port, path=DEFAULT_LOCK_PATH, pid=None):
+_OPENS_TAB = {True: "tab", False: "no-tab"}
+
+
+def record_port(port, path=DEFAULT_LOCK_PATH, pid=None, opens_tab=None):
     """Record the bound server port AND the holder's PID at the start of the lock
     file, as "port pid", so a second launch (which can't take the lock) can both
     open the running instance and -- if the user asks to stop it -- find the
     exact process to terminate without ever guessing by image name. `pid`
     defaults to THIS process's id (record_port runs in the lock holder). Uses its
     own handle -- the write lands outside the locked byte, so the holder writes it
-    and a second process reads it concurrently."""
+    and a second process reads it concurrently.
+
+    `opens_tab` (True/False) is added as a third word when it is known: whether
+    this instance opens its own browser tab, see read_opens_tab. Older versions
+    read only the first two."""
     if pid is None:
         pid = os.getpid()
     path = Path(path)
@@ -63,7 +70,9 @@ def record_port(port, path=DEFAULT_LOCK_PATH, pid=None):
         path.touch()
     with open(path, "r+", encoding="utf-8") as handle:
         handle.seek(0)
-        handle.write(f"{int(port)} {int(pid)}")
+        handle.write(" ".join(
+            [str(int(port)), str(int(pid))]
+            + ([_OPENS_TAB[bool(opens_tab)]] if opens_tab is not None else [])))
         handle.truncate()
         handle.flush()
 
@@ -106,6 +115,19 @@ def read_lock_info(path=DEFAULT_LOCK_PATH):
         except ValueError:
             pid = None
     return (port, pid)
+
+
+def read_opens_tab(path=DEFAULT_LOCK_PATH):
+    """Whether the running instance opens its own browser tab when it is ready:
+    True, False, or None when it isn't known (nothing recorded yet, or an older
+    version wrote the file)."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            parts = handle.read().split()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return {word: value for value, word in _OPENS_TAB.items()}.get(
+        parts[2] if len(parts) > 2 else None)
 
 
 def read_recorded_port(path=DEFAULT_LOCK_PATH):

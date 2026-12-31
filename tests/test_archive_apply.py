@@ -330,6 +330,96 @@ class WallpaperTest(ApplyTestCase):
         self.assertIn("wallpaper dir missing: Wallpaper/Phone/", err)
 
 
+class OutsideTheArchiveTest(ApplyTestCase):
+    """A setting that leads out of ARCHIVE_DIR is flagged by name, never followed."""
+
+    BAD = ("../out", "..", "Neon Ward/../../out", "C:/out", "C:out", "/out", "\\\\server\\share", "..\\out", ".. /out")
+
+    def plan(self, layout, **entry):
+        key = self.add(1)
+        self.manifest[key].update(entry)
+        rows, _ = archive.plan_moves(self.manifest, layout, [("TK", "Taken Kingdom")], self.archive)
+        return rows
+
+    def assert_flagged(self, rows, *words):
+        self.assertEqual([(r["outcome"], r["flag_reason"]) for r in rows], [("flag", "outside_archive")])
+        for word in words:
+            self.assertIn(word, rows[0]["flag_detail"])
+
+    def layout(self, **changes):
+        layout = json.loads(json.dumps(LAYOUT))
+        layout.update(changes)
+        return layout
+
+    def test_franchise_folders_and_aliases(self):
+        for bad in self.BAD:
+            with self.subTest(bad=bad):
+                franchises = {bad: {"style": "flat"}}
+                self.assert_flagged(
+                    self.plan(self.layout(franchises=franchises, franchise_aliases={"Port": bad}), franchise=["Port"]),
+                    "franchise alias 'Port'", bad, "Franchise aliases")
+                self.assert_flagged(self.plan(self.layout(franchises=franchises), franchise=[bad]),
+                                    "under franchises in layout.json")
+
+    def test_character_and_group_folders(self):
+        nested = {"Moon": {"style": "nested", "characters": ["../../out"]}}
+        self.assert_flagged(self.plan(self.layout(franchises=nested, character_aliases={"Moon": {"Lu": "../../out"}}),
+                                      franchise=["Moon"], character_guess=["Lu"]),
+                            "character alias 'Lu' in Moon", "Character aliases")
+        self.assert_flagged(self.plan(self.layout(franchises=nested, group_subfolder="../../g"),
+                                      franchise=["Moon"], same_series_group=True), "group_subfolder", "layout.json")
+
+    def test_special_and_wallpaper_folders(self):
+        special = LAYOUT["special_folders"]
+        self.assert_flagged(self.plan(self.layout(special_folders={**special, "crossover": "../x"}), crossover=True),
+                            "'crossover' under special_folders")
+        for key in ("wallpaper_root", "wallpaper_pc"):
+            rows = self.plan(self.layout(special_folders={**special, key: "../../x"}), wallpaper="pc")
+            self.assert_flagged(rows, key)  # the whole image, not just the copy
+        rows = self.plan(self.layout(special_folders={**special, "wallpaper_pc": "../../x"}), wallpaper="phone")
+        self.assertEqual([r["outcome"] for r in rows], ["move", "copy"])  # not asked for, so not in the way
+
+    def test_a_code_with_a_path_in_it(self):
+        (self.archive / "Others/Known Series").mkdir(parents=True)
+        key = self.add(1)
+        self.manifest[key].update(franchise=["Taken Kingdom"])
+        rows, _ = archive.plan_moves(self.manifest, self.layout(), [("../../x", "Taken Kingdom")], self.archive)
+        self.assert_flagged(rows, "shortname code")
+
+    def test_valid_names_still_file(self):
+        for name in ("Neon Ward", "...And Justice", "Neon..Ward", "Re Zero (2)"):
+            with self.subTest(name=name):
+                (self.archive / name).mkdir(exist_ok=True)
+                rows = self.plan(self.layout(franchises={name: {"style": "flat"}}), franchise=[name])
+                self.assertEqual([r["outcome"] for r in rows], ["move"])
+
+    def test_the_archive_is_not_resolved(self):
+        with mock.patch.object(Path, "resolve", side_effect=AssertionError("touched the drive")):
+            self.plan(self.layout())
+
+    def test_checked_again_before_the_move_and_the_run_goes_on(self):
+        first, second = self.add(1, wallpaper="pc"), self.add(2)
+        outside = self.tmp / "out"
+        outside.mkdir()
+        real = archive.plan_moves
+
+        def plan(*args, **kwargs):
+            rows, skipped = real(*args, **kwargs)
+            for r in rows:
+                if r["post_id"] == first and r["outcome"] == "move":
+                    r["dest_path"], r["dest_rel"] = self.archive / ".." / "out" / "a.jpg", "../out/a.jpg"
+            return rows, skipped
+
+        code, _, err = self.run_main(mock.patch.object(archive, "plan_moves", side_effect=plan))
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.statuses(), ["approved", "archived"])
+        self.assertEqual(self.saved[first]["archive_flag"], "outside_archive")
+        self.assertIn("was not filed", err)
+        self.assertTrue(self.staged(first).exists())
+        self.assertTrue(self.filed(second).exists())
+        self.assertEqual(list((self.archive / "Wallpaper/PC").iterdir()), [])
+
+
 class SaveCadenceTest(ApplyTestCase):
     def test_saves_every_25_operations_and_at_the_end(self):
         for n in range(1, 31):  # 30 moves + 30 copies = 60 operations

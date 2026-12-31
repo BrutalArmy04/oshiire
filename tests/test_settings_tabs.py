@@ -36,6 +36,7 @@ in tearDownClass.
     python tests/test_settings_tabs.py
 """
 import copy
+import html
 import json
 import os
 import shutil
@@ -302,7 +303,7 @@ class CharacterFoldersTabTest(SettingsTabsTestCase):
         self.archived("t3_a2", f"{FOLDER}/Sera/t3_a2.jpg", ["Serah"])
 
         result = self.review.on_character_promote(FOLDER, "Serah", "Sera")
-        status = result[self.review.char_status_md]
+        status = html.unescape(result[self.review.char_status_md])
 
         self.assertIn("**2** archived image(s) for Serah", status)
         self.assertIn(f"{FOLDER}/Sera/", status)
@@ -313,7 +314,7 @@ class CharacterFoldersTabTest(SettingsTabsTestCase):
         self.archived("t3_k1", f"{FOLDER}/Kestrel/t3_k1.jpg", ["Kestrel"])
 
         result = self.review.on_character_merge(FOLDER, "Kestrel", "Sera")
-        status = result[self.review.char_status_md]
+        status = html.unescape(result[self.review.char_status_md])
 
         self.assertIn("**1** archived image(s) for Kestrel", status)
         self.assertIn(f"{FOLDER}/Kestrel/", status)
@@ -442,7 +443,7 @@ class SyncTabTest(SettingsTabsTestCase):
             "t3_odd": sync.MOVED_UNKNOWN,
         })
 
-        report = self.report(result)
+        report = html.unescape(self.report(result))
         for bucket in sync.BUCKET_ORDER:
             self.assertIn(sync.BUCKET_LABELS[bucket], report)
         self.assertIn(sync.UNTRACKED_LABEL, report)
@@ -457,7 +458,7 @@ class SyncTabTest(SettingsTabsTestCase):
 
     def test_scan_renders_the_layout_audit(self):
         self.seed()
-        report = self.report(self.scan())
+        report = html.unescape(self.report(self.scan()))
         self.assertIn(sync.ALIAS_KEY_IS_FRANCHISE, report)
         self.assertIn("alias key is the franchise's own name", report)
 
@@ -546,7 +547,7 @@ class SyncTabTest(SettingsTabsTestCase):
         self.assertEqual(load_manifest(self.manifest_path)["t3_move"]["archive_path"],
                          f"{FOLDER}/Kestrel/t3_move.jpg", "the write must reach disk")
 
-        report = self.report(result)
+        report = html.unescape(self.report(result))
         self.assertIn("1 archive_path(s) rewritten", report)
         self.assertIn(f"{FOLDER}/Sera/t3_move.jpg", report)
         self.assertIn(f"{FOLDER}/Kestrel/t3_move.jpg", report)
@@ -606,7 +607,7 @@ class SyncTabTest(SettingsTabsTestCase):
             result = self.review._sync_tab_open()
             problem = result[self.review.sync_archive_problem_md]
             self.assertTrue(problem["visible"])
-            self.assertIn("isn't reachable", problem["value"])
+            self.assertIn("isn't reachable", html.unescape(problem["value"]))
             self.assertFalse(result[self.review.sync_scan_btn]["interactive"])
             self.assertFalse(self.apply_enabled(result))
         finally:

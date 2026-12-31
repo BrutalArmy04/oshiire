@@ -121,6 +121,21 @@ class SelectionTest(IdsTestCase):
         self.assertEqual(self.requested, [])
         self.assertEqual(self.log(), [])
 
+    def test_an_invalid_id_is_reported_and_never_used(self):
+        out = self.run_cli("--ids", "../x", "a/b", "t3_have1")
+        self.assertIn("Not a post id, skipped: '../x' 'a/b'", out)
+        self.assertIn("Already in the manifest, skipped: have1", out)
+        self.assertEqual((self.requested, self.log()), ([], []))
+
+    def test_an_invalid_id_in_the_csv_is_counted_and_the_sweep_goes_on(self):
+        self.set_csv("../x", POST)
+        self.write(backfill.STATE_PATH, {"next_row": 0, "totals": {}})
+        self.responses = [collapsed_gallery()]
+        out = self.run_cli("--limit", "2")
+        self.assertIn("invalid post id '../x'", out)
+        self.assertEqual(self.requested, [backfill.permalink_for(POST)])
+        self.assertEqual(self.state()["next_row"], 2)
+
     def test_the_rest_still_run(self):
         self.responses = [text_post(image_link(preview_url("aaa")))]
         self.run_cli("--ids", "have1", "nosuch", POST)

@@ -7,8 +7,11 @@ guess_character_ai() as the thin seam-shaped wrapper.
 Only runs on images the metadata path (tagger.py) left unresolved -- see
 ai_tag.py for the selection logic. Never sets crossover or status.
 """
+import contextlib
 import re
+import sys
 
+import notelemetry  # noqa: F401  (before anything that imports huggingface_hub)
 from PIL import Image
 from imgutils.tagging import wd14
 from imgutils.tagging.wd14 import get_wd14_tags
@@ -68,6 +71,52 @@ def download_model(model_name=None):
     from huggingface_hub import hf_hub_download
     return [hf_hub_download(repo_id=repo, filename=filename)
             for repo, filename in model_files(model_name)]
+
+
+@contextlib.contextmanager
+def _offline():
+    """huggingface_hub makes no request inside this block. It reads HF_HUB_OFFLINE
+    from the environment only once, when it is imported, and checks its own
+    constant on every request, so the constant is what has to change."""
+    from huggingface_hub import constants
+    before = constants.HF_HUB_OFFLINE
+    constants.HF_HUB_OFFLINE = True
+    try:
+        yield
+    finally:
+        constants.HF_HUB_OFFLINE = before
+
+
+def _load_model():
+    """What get_wd14_tags() loads first. imgutils keeps both in memory."""
+    wd14._get_wd14_model(wd14._DEFAULT_MODEL_NAME)
+    wd14._get_wd14_labels(wd14._DEFAULT_MODEL_NAME, True)
+
+
+def _get_tags(img):
+    """get_wd14_tags without contacting Hugging Face when the model is already
+    here. Only a model that can't be loaded that way is worth trying online: any
+    other error is about the image and is raised as it is."""
+    def tags():
+        return get_wd14_tags(
+            img, character_threshold=AI_CHARACTER_THRESHOLD_FLOOR, no_underline=True)
+
+    if not model_is_cached():
+        return tags()
+    with _offline():
+        try:
+            return tags()
+        except Exception:
+            try:
+                _load_model()
+            except Exception as exc:
+                problem = exc
+            else:
+                raise
+    print(f"The downloaded AI model couldn't be loaded ({type(problem).__name__}); "
+          "checking it online.", file=sys.stderr)
+    return tags()
+
 
 # Provisional thresholds, sanity-checked against real staging/ images during
 # Slice 4 Step 1 (confidence on genuine matches came back 0.98-0.99, well
@@ -133,9 +182,7 @@ def guess_franchise_and_character_ai(image_path, franchise_hint=None):
     crossover; that stays exactly as metadata/human left it."""
     franchise_hint = list(franchise_hint or [])
     with _open_image(image_path) as img:
-        _, _, character_tags = get_wd14_tags(
-            img, character_threshold=AI_CHARACTER_THRESHOLD_FLOOR, no_underline=True,
-        )
+        _, _, character_tags = _get_tags(img)
 
     candidates = [(*_split_tag(tag), score) for tag, score in character_tags.items()]
 

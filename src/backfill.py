@@ -73,12 +73,12 @@ import runlock
 from hash_index import DEFAULT_DB, query_image, read_hash_bits, _configure_pillow
 from manifest import load_manifest, save_manifest
 from postpage import GalleryParseError, body_images, gallery_images, image_url as media_url
+from posturls import bare_post_id, image_extension, is_post_id, url_extension, url_host
 from tag import tag_entry
 from tombstones import check_image, load_signatures
 from useragent import (
     RedditAuthWall,
     build_headers,
-    build_user_agent,
     is_login_wall,
 )
 from ingest import (
@@ -259,9 +259,7 @@ def _thing_tag(html: str, csv_id: str) -> Optional[str]:
 
 
 def _looks_like_image_url(url: str) -> bool:
-    ext = Path(url.split("?", 1)[0]).suffix.lower()
-    host = url.split("/", 3)[2] if "://" in url else ""
-    return ext in IMAGE_EXTENSIONS or host in {"i.redd.it", "i.imgur.com"}
+    return url_extension(url) in IMAGE_EXTENSIONS or url_host(url) in {"i.redd.it", "i.imgur.com"}
 
 
 def extract_images(html: str, csv_id: str, permalink: str) -> tuple[str, list[str], Optional[str]]:
@@ -349,7 +347,9 @@ def load_rows() -> list[tuple[str, str]]:
         next(reader, None)  # header: id,permalink
         for rec in reader:
             if len(rec) >= 2 and rec[0].strip():
-                rows.append((rec[0].strip(), rec[1].strip()))
+                # An invalid id stays in the list: the saved cursor counts rows.
+                csv_id = rec[0].strip()
+                rows.append((bare_post_id(csv_id) or csv_id, rec[1].strip()))
     return rows
 
 
@@ -426,7 +426,7 @@ def process_image(csv_id, fullname, image_index, title, subreddit, permalink,
     """Download one image to tmp, route it, and (for keeps) move into staging +
     create a tagged manifest entry. Returns the outcome bucket. Raises nothing
     the caller can't survive -- download/hash errors surface as 'failed'."""
-    ext = Path(image_url.split("?", 1)[0]).suffix or ".jpg"
+    ext = image_extension(image_url)
     suffix = f"_{image_index}" if image_index is not None else ""
     tmp_path = TMP_DIR / f"{fullname}{suffix}{ext}"
     try:
@@ -543,8 +543,11 @@ def run(args) -> None:
         fullname = "t3_" + csv_id  # CSV ids are bare; manifest is t3_ fullnames
         batch["processed"] += 1
 
+        if not is_post_id(csv_id):
+            batch["failed"] += 1
+            print(f"  [{i}] skipped: invalid post id {csv_id[:60]!r}", file=sys.stderr)
         # 1. Free dedup -- already in the manifest, in any status. No fetch.
-        if fullname in known_post_ids:
+        elif fullname in known_post_ids:
             batch["manifest_skip"] += 1
             log_outcome({"post_id": fullname, "outcome": "manifest_skip"})
         else:
@@ -672,7 +675,7 @@ def run_retry_failed(args) -> None:
         return
 
     rows = load_rows()
-    permalink_by_id = {csv_id: permalink for csv_id, permalink in rows}
+    permalink_by_id = {csv_id: permalink for csv_id, permalink in rows if is_post_id(csv_id)}
     manifest = load_manifest()
     known_post_ids = {e.get("post_id") for e in manifest.values()}
 
@@ -715,7 +718,12 @@ def run_ids(args) -> None:
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     STAGING_DIR.mkdir(parents=True, exist_ok=True)
 
-    ids = list(dict.fromkeys(i.strip().lower().removeprefix("t3_") for i in args.ids))
+    asked = [i.strip().lower() for i in args.ids]
+    invalid = [i for i in asked if not is_post_id(i)]
+    if invalid:
+        print("Not a post id, skipped: " + " ".join(repr(i[:60]) for i in invalid),
+              file=sys.stderr)
+    ids = list(dict.fromkeys(bare_post_id(i) for i in asked if is_post_id(i)))
     permalink_by_id = dict(load_rows())
     manifest = load_manifest()
     known_post_ids = {e.get("post_id") for e in manifest.values()}

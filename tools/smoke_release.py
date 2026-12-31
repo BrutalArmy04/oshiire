@@ -70,9 +70,10 @@ def _dotenv_in_reach(start):
     return None
 
 
-def _status(base, path):
+def _status(base, path, data=None, headers=None):
+    request = urllib.request.Request(base + path, data=data, headers=headers or {})
     try:
-        with urllib.request.urlopen(base + path, timeout=30) as resp:
+        with urllib.request.urlopen(request, timeout=30) as resp:
             return resp.status
     except urllib.error.HTTPError as exc:
         return exc.code
@@ -258,6 +259,28 @@ def main():
         assert codes == expected, codes
         return ", ".join(f"{k} {v}" for k, v in codes.items())
     check("server: / and font 200, config.env and .env 403", serve)
+
+    def other_sites():
+        review = state["review"]
+        base = f"http://127.0.0.1:{review.demo.server_port}"
+        upload = (b'--b\r\nContent-Disposition: form-data; name="files"; filename="a.txt"'
+                  b"\r\n\r\nsmoke\r\n--b--\r\n")
+        form = {"Content-Type": "multipart/form-data; boundary=b"}
+        codes = {
+            "foreign Host": _status(base, "/", headers={"Host": "evil.example"}),
+            "foreign Origin upload": _status(base, "/gradio_api/upload", upload,
+                                             {**form, "Origin": "https://evil.example"}),
+            "own upload": _status(base, "/gradio_api/upload", upload, {**form, "Origin": base}),
+        }
+        expected = {"foreign Host": 403, "foreign Origin upload": 403, "own upload": 200}
+        assert codes == expected, codes
+        with urllib.request.urlopen(
+                base + review._gradio_file_url(review._USERSCRIPT_PATH), timeout=30) as resp:
+            shown = resp.headers.get("Content-Disposition") or ""
+            assert resp.status == 200 and not shown.startswith("attachment"), shown
+            assert resp.read() == Path(review._USERSCRIPT_PATH).read_bytes()
+        return ", ".join(f"{k} {v}" for k, v in codes.items()) + ", userscript opens"
+    check("server: other websites refused, userscript served", other_sites)
 
     if "review" in state:
         try:

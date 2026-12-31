@@ -19,7 +19,7 @@ import re
 import sys
 import unicodedata
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Optional
 
 import fsutil
@@ -681,6 +681,31 @@ def folder_name_problem(name: str) -> Optional[str]:
     if stripped.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
         return f"{stripped!r} is a reserved Windows name and can't be used as a folder."
     return None
+
+
+def folder_path_problem(path: str) -> Optional[str]:
+    """folder_name_problem for a folder that may be given as a path inside the
+    archive ("Others/Known Series"): every part has to be a usable name."""
+    stripped = (path or "").strip()
+    if not stripped:
+        return folder_name_problem(stripped)
+    if any(not part.strip() for part in stripped.split("/")):
+        return f"{stripped!r} has an empty part. Type a folder inside the archive, like Series/Name."
+    return next(filter(None, map(folder_name_problem, stripped.split("/"))), None)
+
+
+def leaves_archive(rel: str) -> bool:
+    """True when `rel`, a configured folder or a path built from them, isn't
+    inside the archive it is joined to: absolute, on a drive, or going up. Looks
+    at the names only, never at the disk."""
+    windows = PureWindowsPath(rel)
+    if windows.drive or windows.root:  # a leading / counts as root, too
+        return True
+    return any(
+        re.fullmatch(r"[A-Za-z]:", part)
+        # Windows drops trailing dots and spaces, so ".. " is ".." as well.
+        or (part.startswith("..") and not part.strip(". "))
+        for part in re.split(r"[\\/]", rel))
 
 
 def find_character_folder_match(characters, name: str):
@@ -1348,10 +1373,14 @@ def _matching_shortname_indices(lines: list, full_name: str):
     return matches, False
 
 
-def find_shortname_collision(shortname_path: Path, code: str, full_name: str) -> Optional[str]:
+def find_shortname_collision(shortname_path: Path, code: str, full_name: str,
+                             renaming: Optional[str] = None) -> Optional[str]:
     """Returns the existing full_name already using `code`, if any, when that
     full_name differs from the one being saved -- else None. Guards against
-    two different series silently sharing one undecodable code."""
+    two different series silently sharing one undecodable code.
+
+    `renaming` is the exact full name of the entry that is about to become
+    `full_name`, so its code counts as free."""
     if not shortname_path.exists():
         return None
     lines = shortname_path.read_text(encoding="utf-8").splitlines()
@@ -1364,6 +1393,8 @@ def find_shortname_collision(shortname_path: Path, code: str, full_name: str) ->
         if parsed is None:
             continue
         existing_code, existing_full = parsed
+        if renaming is not None and existing_full == renaming:
+            continue
         if _normalize_series_name_folded(existing_code) == target_code:
             return existing_full
     return None
@@ -1401,6 +1432,9 @@ def save_shortname_entry(shortname_path: Path, code: str, full_name: str,
     instead of appending a near-duplicate under a second code."""
     if not (code or "").strip():
         raise ValueError(f"The shortname code for {full_name!r} is blank.")
+    problem = shortname_code_problem(code)
+    if problem:
+        raise ValueError(problem)
     lines = shortname_path.read_text(encoding="utf-8").splitlines() if shortname_path.exists() else []
     indices, exact = _matching_shortname_indices(lines, full_name)
     if respell is not None:

@@ -38,6 +38,7 @@ from instance import (
     acquire_single_instance,
     clear_recorded_port,
     read_lock_info,
+    read_opens_tab,
     read_recorded_port,
 )
 
@@ -166,7 +167,12 @@ def _setup_stdio(log_dir=Path("data")):
             log.replace(prev)
         except OSError:
             pass
-    stream = open(log, "w", encoding="utf-8", errors="replace", buffering=1)
+    import atexit
+    from logstream import RedactingStream
+    stream = RedactingStream(
+        open(log, "w", encoding="utf-8", errors="replace", buffering=1),
+        config.secret_watcher())
+    atexit.register(stream.finish)
     sys.stdout = stream
     sys.stderr = stream
 
@@ -404,8 +410,8 @@ def _show_already_running(mode, port, remaining_poll, *,
     When `port` is still None the window shows 'Starting…' for about 30 seconds,
     then 'still starting' with a Stop button, while a background thread waits
     until a port appears or the first copy closes. It then swaps to the buttons --
-    or, in browser mode once a port appears, opens a tab and closes; if the first
-    copy closed, it says to open Oshiire again. One webview.start()."""
+    or, in browser mode once a port appears, opens a tab (no tab if the first copy opens
+    its own) and closes; if the first copy closed, it says to open Oshiire again. One webview.start()."""
     try:
         import webview
     except ImportError:
@@ -435,7 +441,7 @@ def _show_already_running(mode, port, remaining_poll, *,
             api.cond.wait(timeout=seconds)
             return not api.closed
 
-    def _deliver_port(open_port):
+    def _deliver_port(open_port, opens_own_tab=False):
         with api.cond:
             page = api.next_page(poll_interval)
             if page is None:
@@ -449,8 +455,9 @@ def _show_already_running(mode, port, remaining_poll, *,
             else:
                 open_in_browser = False
         if open_in_browser:
-            import webbrowser
-            webbrowser.open(_themed_url(open_port))
+            if not opens_own_tab:  # else the first copy is opening one right now
+                import webbrowser
+                webbrowser.open(_themed_url(open_port))
             try:
                 window.destroy()
             except Exception:
@@ -483,7 +490,7 @@ def _show_already_running(mode, port, remaining_poll, *,
 
             found = read_recorded_port()
             if found is not None:
-                _deliver_port(found)
+                _deliver_port(found, opens_own_tab=read_opens_tab() is True)
                 return
 
             now = time.monotonic()
@@ -1044,11 +1051,13 @@ def _handle_already_running(mode):
     process always exits afterwards (the fresh instance, if any, carries on). The
     open/dismiss paths never touch stdio, so the running instance's log is never
     rotated out from under it."""
-    lock_pid = read_lock_info()[1]
+    recorded_port, lock_pid = read_lock_info()
     # Quick, windowless poll: the common case is the instance is already up and
     # its port is recorded, so a browser launch just opens a tab.
     port = _wait_for_recorded_port(timeout=_QUICK_POLL_S, interval=0.25)
     if port is not None and mode == "browser":
+        if recorded_port is None and read_opens_tab() is True:
+            return  # it was still starting, and opens its own tab when it's ready
         import webbrowser
         webbrowser.open(_themed_url(port))
         return
@@ -1168,7 +1177,7 @@ def _shutdown():
             traceback.print_exc()
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.flush()
+            getattr(stream, "finish", stream.flush)()
         except Exception:
             pass
 

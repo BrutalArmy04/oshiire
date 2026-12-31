@@ -60,8 +60,10 @@ Fedora 29+). On Linux Oshiire opens in your web browser.
 - **Ingest needs your Reddit username and a login cookie** copied from your
   browser, and the cookie expires — see
   [Reddit login cookie](docs/SETUP.md#reddit-login-cookie).
-- **Nothing leaves your computer** except the requests to Reddit and the
-  one-time model download.
+- **Nothing leaves your computer** except the requests to Reddit, the image
+  downloads and the one-time model download. A saved post can link to an image
+  on another site, and Oshiire downloads it from there. Your Reddit username
+  goes only to Reddit, and your login cookie only to `old.reddit.com`.
 
 **Setup & usage in depth:** see [docs/SETUP.md](docs/SETUP.md).
 **Reaching saves the saved list can't show:** see [docs/BACKFILL.md](docs/BACKFILL.md).
@@ -74,7 +76,7 @@ window instead (Windows), or set Light / Dark / Match system, under **Manage →
 Settings → App** (stored in `data/settings.json` in your data folder). In browser mode, **Quit Oshiire** in the
 header stops it; in a window, closing the window quits. A second double-click
 while it's already running just opens another tab (browser) or focuses the
-window.
+window. If the first copy is still starting, its own tab is the only one.
 
 Everything is driven from the **home menu**, no terminal:
 

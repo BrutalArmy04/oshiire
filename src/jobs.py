@@ -8,8 +8,8 @@ run AS THEY ARE, via [sys.executable, *argv], never imported for execution.
 
 Secrets never reach a log: every child line passes through redact() before it is
 yielded, and the only log written to disk, data/jobs.log, is made from those same
-redacted lines. (data/oshiire.log, the app's own log, keeps the child's verbatim
-stderr and is a separate file.)
+redacted lines. (data/oshiire.log, the app's own log, is a separate file; it
+holds no child output and is redacted too.)
 """
 import contextlib
 import io
@@ -29,6 +29,7 @@ import config
 import datahome
 import fsutil
 import runlock
+from logstream import redact
 
 # Imported for its path/parse helpers only (CSV_PATH, STATE_PATH, load_rows,
 # load_state) -- the single source of truth for the back-catalogue cursor. The
@@ -107,13 +108,6 @@ def archive_apply_steps():
 # --------------------------------------------------------------------------- #
 # Redaction -- every child line goes through this before it is yielded
 # --------------------------------------------------------------------------- #
-_REDACTED = "[redacted]"
-_FEED_RE = re.compile(r"(feed=)[^&\s]+")
-_SESSION_RE = re.compile(r"(reddit_session=)[^&\s]+")
-_TOKEN_RE = re.compile(r"(token_v2=)[^&\s]+")
-_COOKIE_RE = re.compile(r"(Cookie:).*", re.IGNORECASE)
-
-
 def _secrets_from_env():
     """The literal secret VALUES to scrub from child output, read fresh from
     the merged config (env > .env > data/config.env): the feed= query token of REDDIT_SAVED_FEED_URL and every cookie value
@@ -123,25 +117,12 @@ def _secrets_from_env():
     return config.secret_values()
 
 
-def redact(line, secrets=()):
-    """Mask the per-account feed token, the two session secrets, any Cookie:
-    header value, and every literal `secrets` value that appears anywhere in the
-    line. Ordinary lines come back byte-identical."""
-    line = _FEED_RE.sub(r"\1" + _REDACTED, line)
-    line = _SESSION_RE.sub(r"\1" + _REDACTED, line)
-    line = _TOKEN_RE.sub(r"\1" + _REDACTED, line)
-    line = _COOKIE_RE.sub(r"\1 " + _REDACTED, line)
-    for secret in secrets:
-        line = line.replace(secret, _REDACTED)
-    return line
-
-
 # --------------------------------------------------------------------------- #
 # App relabelling -- a few child lines are written for someone at a terminal and
 # read wrong inside the app (where there is no "--apply" to type). This maps such
 # a line to its in-app wording. It is applied to the DISPLAYED job log only,
-# after redaction -- never to data/oshiire.log, which keeps the child's verbatim
-# output. Add future command-line-only hints as new {cli_line: app_line} pairs.
+# after redaction -- never to data/jobs.log, which keeps the child's own
+# wording. Add future command-line-only hints as new {cli_line: app_line} pairs.
 # --------------------------------------------------------------------------- #
 _CLI_TO_APP = {
     "Dry-run only -- nothing was moved. Re-run with --apply to perform these moves.":

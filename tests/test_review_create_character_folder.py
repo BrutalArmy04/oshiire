@@ -1,4 +1,5 @@
 """Review's "Create a new folder" in the character-name panel, and shared folder-name validation."""
+import html
 import json
 import sys
 import unittest
@@ -183,9 +184,8 @@ class ReviewCreateCharacterFolderTest(CreateFolderBase):
                 before = self.everything()
                 render = self.do("character_alias_create", "Selene Prime")
                 self.assertIn("nothing was saved", self.header(render))
-                self.assertTrue(
-                    "isn't reachable" in self.header(render) or "ARCHIVE_DIR isn't set" in self.header(render)
-                )
+                header = html.unescape(self.header(render))
+                self.assertTrue("isn't reachable" in header or "ARCHIVE_DIR isn't set" in header)
                 self.assertEqual(self.current(), "t3_p1")
                 self.assertEqual(render[self.review.char_alias_new_folder_box], "Selene Prime")
                 self.assertEqual(self.everything(), before)

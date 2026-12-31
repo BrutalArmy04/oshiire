@@ -2,10 +2,11 @@
 
 Every component that talks to Reddit identifies itself the same way, per
 Reddit's API etiquette guidelines: a product token, a short description, and a
-contact. Four callers need that string -- `ingest.py` (saved-list walk + image
-downloads + gallery permalinks), `backfill.py` (the CSV sweep), `calibrate.py`
-(the threshold measurement run) and `tombstones.py` (fetching a placeholder
-card to sign) -- so it lives here rather than being retyped in each.
+contact. Several callers need that string -- `ingest.py` (saved-list walk +
+gallery permalinks), `backfill.py` (the CSV sweep), `calibrate.py` (the
+threshold measurement run) and `imagefetch.py` (every image download, including
+the placeholder cards `tombstones.py` signs) -- so it lives here rather than
+being retyped in each.
 
 STDLIB ONLY, DELIBERATELY. This module exists to be importable from anywhere
 without dragging anything along: importing it pulls in only the stdlib and `version`.
@@ -42,14 +43,16 @@ _LOGOUT_RE = re.compile(
 )
 
 
-def build_user_agent(product: str = DEFAULT_PRODUCT) -> str:
+def build_user_agent(product: str = DEFAULT_PRODUCT, *, include_username: bool = True) -> str:
     """`<product>:<version> (<description>; <contact>)`.
 
     Contact is `/u/<name>` when REDDIT_USERNAME is set in the environment,
     else a generic pointer. Read at call time rather than import time so a
     caller that loads .env after importing this still gets the username.
+
+    `include_username=False` leaves it out, for hosts that aren't Reddit's.
     """
-    username = os.environ.get("REDDIT_USERNAME", "").strip()
+    username = os.environ.get("REDDIT_USERNAME", "").strip() if include_username else ""
     contact = f"/u/{username}" if username else FALLBACK_CONTACT
     return f"{product}:{VERSION} ({DESCRIPTION}; {contact})"
 

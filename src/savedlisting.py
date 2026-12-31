@@ -28,10 +28,10 @@ STDLIB parsing (`html.parser`), no new dependency. The one network call is
 """
 import re
 from html.parser import HTMLParser
-from pathlib import Path
 from urllib.parse import quote, urlparse, urlsplit
 
 import redditclient
+from posturls import url_extension
 from useragent import build_headers, has_logout_marker, is_login_wall
 
 LISTING_HOST = "old.reddit.com"
@@ -186,7 +186,7 @@ def classify_row(row):
     if domain == "v.redd.it" or host == "v.redd.it":
         return "skip", "video_post", None
     if (domain == "i.redd.it" or host == "i.redd.it"
-            or Path(parsed.path).suffix.lower() in IMAGE_EXTENSIONS):
+            or url_extension(url) in IMAGE_EXTENSIONS):
         return "image", None, url
     return "skip", "unsupported_link_type", None
 

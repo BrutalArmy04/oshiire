@@ -56,11 +56,12 @@ from hash_index import (
 # distinct product token below is the part worth keeping: it makes a measurement
 # run attributable separately from ordinary ingest traffic.
 import redditclient
+import imagefetch
 from postpage import GalleryParseError, gallery_images, image_url
+from posturls import bare_post_id, image_extension, url_extension, url_host
 from useragent import (
     RedditAuthWall,
     build_headers,
-    build_user_agent,
     is_login_wall,
 )
 
@@ -72,7 +73,6 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 
 USER_AGENT_PRODUCT = "oshiire-calibrate"
 
-USER_AGENT = build_user_agent(USER_AGENT_PRODUCT)
 HTTP_TIMEOUT = 15
 DOWNLOAD_TIMEOUT = 30
 
@@ -141,9 +141,7 @@ def extract_created_utc(html: str, post_id: str) -> Optional[datetime]:
 
 
 def _looks_like_image_url(url: str) -> bool:
-    ext = Path(url.split("?", 1)[0]).suffix.lower()
-    host = url.split("/", 3)[2] if "://" in url else ""
-    return ext in IMAGE_EXTENSIONS or host in {"i.redd.it", "i.imgur.com"}
+    return url_extension(url) in IMAGE_EXTENSIONS or url_host(url) in {"i.redd.it", "i.imgur.com"}
 
 
 def extract_image_url(html: str, post_id: str, permalink: str) -> tuple[Optional[str], bool]:
@@ -184,14 +182,9 @@ def extract_image_url(html: str, post_id: str, permalink: str) -> tuple[Optional
 
 
 def download_image(url: str, dest_path: Path) -> None:
-    """Stream a URL to disk. Mirrors ingest.download_image. Raises on error."""
-    resp = requests.get(
-        url, headers={"User-Agent": USER_AGENT}, stream=True, timeout=DOWNLOAD_TIMEOUT
-    )
-    resp.raise_for_status()
-    with dest_path.open("wb") as f:
-        for chunk in resp.iter_content(chunk_size=8192):
-            f.write(chunk)
+    """Stream a URL to disk. Uses imagefetch.download_image. Raises on error."""
+    imagefetch.download_image(url, dest_path, product=USER_AGENT_PRODUCT,
+                              timeout=DOWNLOAD_TIMEOUT)
 
 
 # --------------------------------------------------------------------------- #
@@ -209,7 +202,12 @@ def load_rows() -> list[tuple[int, str, str]]:
         header = next(reader, None)  # id,permalink
         for i, rec in enumerate(reader):
             if len(rec) >= 2 and rec[0]:
-                rows.append((i, rec[0].strip(), rec[1].strip()))
+                post_id = bare_post_id(rec[0].strip())
+                if post_id:
+                    rows.append((i, post_id, rec[1].strip()))
+                else:
+                    print(f"  ! row {i} skipped: invalid post id {rec[0].strip()[:60]!r}",
+                          file=sys.stderr)
     return rows
 
 
@@ -364,7 +362,7 @@ def cmd_run(args) -> None:
             print(f"  [{n}/{len(slice_rows)}] {post_id} DEAD/no-image")
             continue
 
-        ext = Path(image_url.split("?", 1)[0]).suffix or ".jpg"
+        ext = image_extension(image_url)
         dest = tmp_dir / f"{post_id}{ext}"
         try:
             download_image(image_url, dest)

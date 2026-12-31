@@ -24,6 +24,7 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 
+import notelemetry  # noqa: F401  (before gradio)
 import gradio as gr
 from dotenv import load_dotenv
 from starlette.exceptions import StarletteDeprecationWarning
@@ -63,7 +64,9 @@ import resolve
 import history
 from hash_index import DEFAULT_DB
 import undolog
-from manifest import display_permalink, load_manifest, save_manifest
+import webguard
+from manifest import load_manifest, save_manifest
+from mdsafe import md_code, md_text, permalink_md
 from resolve import ui_lock
 from tagger import (
     SUBREDDIT_MAP_PATH,
@@ -91,6 +94,7 @@ from shortname import (
     find_character_alias_match,
     find_character_folder_match,
     folder_name_problem,
+    folder_path_problem,
     franchise_folder_and_def,
     is_alias_dismissed,
     is_group_routed,
@@ -959,7 +963,7 @@ def _on_page(fn):
         try:
             _refresh_if_changed()
         except (OSError, ValueError, SystemExit) as exc:
-            return _render_current(f"A file couldn't be read, so nothing was changed: {exc}")
+            return _render_current(f"A file couldn't be read, so nothing was changed: {md_text(exc)}")
         _settle_cursor()
         if page != page_token():
             return _render_current(resolve.STALE_PAGE)
@@ -1187,7 +1191,7 @@ def _duplicate_banner(post_id, entry):
         distance = entry.get("backfill_match_distance")
         lines.append(
             f"**Flagged during backfill as a possible duplicate** "
-            f"(distance {distance}) of `{match_path}`."
+            f"(distance {md_text(distance)}) of {md_code(match_path)}."
         )
 
     matches = find_duplicates(
@@ -1223,7 +1227,7 @@ def _duplicate_banner(post_id, entry):
         # The two tiers must not read alike: red is a decision you can act on
         # in one click, amber explicitly asks you to look at both.
         label = "Duplicate" if match.is_certain else "Possibly related — review both"
-        line = f"**{label}** (distance {match.distance}) — “{match.title}” · {match.where}"
+        line = f"**{label}** (distance {md_text(match.distance)}) — “{md_text(match.title)}” · {md_text(match.where)}"
         if index == thumb_index and len(matches) > 1:
             line += " — *shown below*"
         lines.append(line)
@@ -1362,19 +1366,19 @@ def _render_current(status=""):
     # Locals are named *_text / *_update, never after a component: the dict
     # below keys on the component objects, so a local of the same name would
     # shadow one and the key would silently become a plain string.
-    title_text = f"### {entry.get('title', '')}"
+    title_text = f"### {md_text(entry.get('title'))}"
     local_path = entry.get("local_path")
     image_path = str(Path(local_path).resolve()) if local_path else None
     # Display-only host normalization; the manifest keeps its own spelling
     # (see manifest.display_permalink).
-    permalink = display_permalink(entry.get("permalink", ""))
+    permalink = permalink_md(entry.get("permalink"))
     meta_text = (
-        f"**Subreddit:** r/{entry.get('subreddit', '')}  \n"
-        f"**Link:** [{permalink}]({permalink})  \n"
-        f"**Guess confidence:** {entry.get('guess_confidence')} · "
-        f"**source:** {entry.get('guess_source')}"
+        f"**Subreddit:** r/{md_text(entry.get('subreddit'))}  \n"
+        f"**Link:** {permalink}  \n"
+        f"**Guess confidence:** {md_text(str(entry.get('guess_confidence')))} · "
+        f"**source:** {md_text(str(entry.get('guess_source')))}"
     )
-    is_oc = not entry.get("franchise") and bool(_OC_TITLE_RE.search(entry.get("title", "")))
+    is_oc = not entry.get("franchise") and bool(_OC_TITLE_RE.search(entry.get("title") or ""))
     if is_oc:
         meta_text += "\n\n**Original character (OC)** — will file to `Others/Artist's Original`."
     character_text = "\n".join(entry.get("character_guess", []))
@@ -1449,7 +1453,7 @@ def _render_current(status=""):
         wallpaper_box: gr.update(choices=_wallpaper_choices(suggested), value=wallpaper_value),
         undo_btn: _undo_button(),
         map_prompt_group: gr.update(visible=map_open, elem_classes=["confirm-panel"] if map_open else []),
-        map_prompt_md: (f"r/{pending['subreddit']} isn't mapped yet. Remember this for future posts?"
+        map_prompt_md: (f"r/{md_text(pending['subreddit'])} isn't mapped yet. Remember this for future posts?"
                         if map_open else ""),
         map_prompt_radio: gr.update(choices=pending["map_choices"] if map_open else [],
                                     value="once" if map_open else None),
@@ -2454,14 +2458,7 @@ def _blocked_paths():
     allows -- on the /file= route AND when a handler's output file is moved to
     its cache -- so these win even though the data root (cwd) is otherwise
     servable as component output."""
-    paths = [path for _, path in config.source_files()]
-    paths.append(datahome.APP_DIR / ".env")  # always, even if config read another app dir
-    blocked = []
-    for path in paths:
-        text = str(Path(path).absolute())
-        if text not in blocked:
-            blocked.append(text)
-    return blocked
+    return config.blocked_paths()
 
 
 def on_export_unsave_run():
@@ -2559,8 +2556,8 @@ def _open_data_folder():
         else:
             subprocess.Popen(["xdg-open", str(folder)])
     except Exception:
-        return f"Couldn't open it automatically. Oshiire's data folder is `{folder}`."
-    return f"Opened Oshiire's data folder: `{folder}`"
+        return f"Couldn't open it automatically. Oshiire's data folder is {md_code(folder)}."
+    return f"Opened Oshiire's data folder: {md_code(folder)}"
 
 
 def _open_userscript():
@@ -2751,7 +2748,7 @@ def _reject(status=""):
         if had_file:
             undolog.move_file(local_path, kept)
     except OSError as exc:
-        return _render_current(f"Not rejected, nothing was changed: the file couldn't be moved ({exc}).")
+        return _render_current(f"Not rejected, nothing was changed: the file couldn't be moved ({md_text(exc)}).")
     before = dict(entry)
     entry["status"] = "rejected"
     entry["rejected_at"] = datetime.now(timezone.utc).isoformat()
@@ -2761,7 +2758,7 @@ def _reject(status=""):
         entry.clear()
         entry.update(before)
         return _render_current(
-            f"Not rejected: the manifest couldn't be saved ({exc}). " + _move_back(had_file, kept, local_path))
+            f"Not rejected: the manifest couldn't be saved ({md_text(exc)}). " + _move_back(had_file, kept, local_path))
 
     if not undo_history.push({"type": "reject", "key": key, "prior": prior}):
         status = f"{status} {_UNDO_NOT_SAVED}".strip()
@@ -2776,7 +2773,7 @@ def _move_back(moved, here, there):
     try:
         undolog.move_file(here, there)
     except OSError as exc:
-        return (f"Its file is at {here} and couldn't be moved back ({exc}); "
+        return (f"Its file is at {md_text(here)} and couldn't be moved back ({md_text(exc)}); "
                 "Oshiire does that the next time it starts.")
     return "Nothing was changed."
 
@@ -2922,12 +2919,12 @@ def _character_validation_md(character_list, franchise_list, crossover=False,
     if not unresolved:
         return ""
 
-    lines = [f"**Doesn't match a character folder in {folder}:**"]
+    lines = [f"**Doesn't match a character folder in {md_text(folder)}:**"]
     for name, suggestion in unresolved:
         if suggestion:
-            lines.append(f"- **{name}** — did you mean **{suggestion}**?")
+            lines.append(f"- **{md_text(name)}** — did you mean **{md_text(suggestion)}**?")
         else:
-            lines.append(f"- **{name}** — no matching folder.")
+            lines.append(f"- **{md_text(name)}** — no matching folder.")
     lines.append("Fix the spelling, or press **Accept** to file as-is and save "
                  "it as an alternate name.")
     return "\n".join(lines)
@@ -2972,9 +2969,9 @@ def _franchise_validation_md(franchise_list):
     lines = ["**Doesn't match a known franchise:**"]
     for name, suggestion in unresolved:
         if suggestion:
-            lines.append(f"- **{name}** — did you mean **{suggestion}**?")
+            lines.append(f"- **{md_text(name)}** — did you mean **{md_text(suggestion)}**?")
         else:
-            lines.append(f"- **{name}** — no matching franchise.")
+            lines.append(f"- **{md_text(name)}** — no matching franchise.")
     lines.append("Fix the spelling if this is a typo.")
     return "\n".join(lines)
 
@@ -2990,10 +2987,10 @@ def _character_alias_prompt_md(pending):
     """
     if not pending or not pending.get("alias_variant"):
         return ""
-    name = pending["alias_variant"]
-    folder = pending["alias_folder"]
-    group = layout.get("group_subfolder", "Others_Group")
-    root_fallback = (layout.get("franchises", {}).get(folder) or {}).get("fallback") == "root"
+    name = md_text(pending["alias_variant"])
+    folder = md_text(pending["alias_folder"])
+    group = md_text(layout.get("group_subfolder", "Others_Group"))
+    root_fallback = (layout.get("franchises", {}).get(pending["alias_folder"]) or {}).get("fallback") == "root"
     unfiled = (
         f"it still files into **{folder}** itself, because that franchise sets "
         f"`\"fallback\": \"root\"`"
@@ -3116,12 +3113,12 @@ def _finalize_accept(pending):
             _panel_serial += 1
             pending["serial"] = _panel_serial
             pending_accept = pending
-            return _render_current(f"Not accepted, nothing was saved: {exc}")
+            return _render_current(f"Not accepted, nothing was saved: {md_text(exc)}")
         return _character_alias_panel(
             parsed["characters"], parsed["franchise"], parsed["crossover"],
             parsed["same_series_group"], parsed["wallpaper"],
             parsed["known_series"], parsed["is_oc"],
-            status=f"Not accepted, nothing was saved: {exc}",
+            status=f"Not accepted, nothing was saved: {md_text(exc)}",
         )
 
     step = {"type": "accept", "key": post_id, "prior": parsed["prior"], "edits": edits}
@@ -3166,9 +3163,9 @@ def _known_series_code(franchise):
         return proposed, None
     # Never silently swallow a ticked checkbox -- if nothing above
     # produced a code, say so rather than dropping the override.
-    why = (f"Its code would be **{proposed}**, which “{taken_by}” already uses."
+    why = (f"Its code would be **{md_text(proposed)}**, which “{md_text(taken_by)}” already uses."
            if taken_by else "Oshiire can't make one from this name.")
-    return None, (f"**“{franchise}”** has no shortname code yet. {why}\n\n"
+    return None, (f"**“{md_text(franchise)}”** has no shortname code yet. {why}\n\n"
                   "Type a short code. It's added to the names of images filed under Known Series, "
                   "and saved with the series name when the accept finishes.")
 
@@ -3321,10 +3318,10 @@ def on_code_confirm(code_text):
     code = (code_text or "").strip()
     pending["code_typed"] = code
     pending["code"] = None
-    problem = shortname_code_problem(code)
+    problem = md_text(shortname_code_problem(code))
     if not problem:
         taken_by = find_shortname_collision(Path(layout["shortname_file"]), code, pending["code_for"])
-        problem = taken_by and f"The code {code} is already used by “{taken_by}”. Type another one."
+        problem = taken_by and f"The code {md_text(code)} is already used by “{md_text(taken_by)}”. Type another one."
     if problem:
         return _render_current(problem)
     pending["code"] = code
@@ -3376,7 +3373,7 @@ def on_character_alias_save(selected_character):
     characters = ((layout.get("franchises") or {}).get(folder) or {}).get("characters") or []
     if not pending.get("alias_choices") or not characters:
         return _render_current(
-            f"{folder} has no character folders yet — create a folder or pick another option."
+            f"{md_text(folder)} has no character folders yet — create a folder or pick another option."
         )
     selected = (selected_character or "").strip()
     if not selected:
@@ -3412,12 +3409,12 @@ def on_character_alias_create(folder_name_text):
 
     problem = folder_name_problem(final_name)
     if problem:
-        return _render_current(problem)
+        return _render_current(md_text(problem))
 
     group = layout.get("group_subfolder", "Others_Group")
     if group and final_name.casefold() == group.casefold():
         return _render_current(
-            f"“{group}” is the group folder in {folder} — use “Always file to {group}” instead."
+            f"“{md_text(group)}” is the group folder in {md_text(folder)} — use “Always file to {md_text(group)}” instead."
         )
 
     franchise_def = (layout.get("franchises") or {}).get(folder) or {}
@@ -3425,11 +3422,11 @@ def on_character_alias_create(folder_name_text):
     if alias_target is not None:
         if pending.get("alias_choices"):
             return _render_current(
-                f"“{final_name}” is already an alternate name for “{alias_target}” in {folder} — "
-                f"pick “{alias_target}” under Save alternate name instead."
+                f"“{md_text(final_name)}” is already an alternate name for “{md_text(alias_target)}” in {md_text(folder)} — "
+                f"pick “{md_text(alias_target)}” under Save alternate name instead."
             )
         return _render_current(
-            f"“{final_name}” is already an alternate name for “{alias_target}” in {folder}."
+            f"“{md_text(final_name)}” is already an alternate name for “{md_text(alias_target)}” in {md_text(folder)}."
         )
     existing, is_reversed = find_character_folder_match(
         franchise_def.get("characters") or [], final_name
@@ -3437,12 +3434,12 @@ def on_character_alias_create(folder_name_text):
     if existing is not None:
         if is_reversed:
             return _render_current(
-                f"“{existing}” already exists in {folder} (same name, reversed order) — "
-                f"pick “{existing}” under Save alternate name instead."
+                f"“{md_text(existing)}” already exists in {md_text(folder)} (same name, reversed order) — "
+                f"pick “{md_text(existing)}” under Save alternate name instead."
             )
         return _render_current(
-            f"“{existing}” already exists in {folder} — "
-            f"pick “{existing}” under Save alternate name instead."
+            f"“{md_text(existing)}” already exists in {md_text(folder)} — "
+            f"pick “{md_text(existing)}” under Save alternate name instead."
         )
 
     def write_character():
@@ -3539,17 +3536,17 @@ def _undo_problem(step, entry):
         return "that image is no longer in the manifest."
     status = entry.get("status")
     if status == "archived":
-        return f"“{entry.get('title', '')}” has been filed since."
+        return f"“{md_text(entry.get('title', ''))}” has been filed since."
     expected = {"skip": WAITING_STATUS, "accept": "approved", "reject": "rejected"}[step["type"]]
     if status != expected:
-        return f"“{entry.get('title', '')}” has been changed since."
+        return f"“{md_text(entry.get('title', ''))}” has been changed since."
     if step["type"] == "accept" and not Path(entry["local_path"]).exists():
-        return f"the file of “{entry.get('title', '')}” is missing."
+        return f"the file of “{md_text(entry.get('title', ''))}” is missing."
     if step["type"] == "reject" and not undolog.rejected_path(step["key"], entry["local_path"]).exists():
         if undolog.has_expired(entry):
-            return (f"“{entry.get('title', '')}” was rejected more than {undolog.KEEP_DAYS} days ago, "
+            return (f"“{md_text(entry.get('title', ''))}” was rejected more than {undolog.KEEP_DAYS} days ago, "
                     "so its file has been deleted.")
-        return f"the file of “{entry.get('title', '')}” is missing from {undolog.REJECTED_DIR}."
+        return f"the file of “{md_text(entry.get('title', ''))}” is missing from {undolog.REJECTED_DIR}."
     return None
 
 
@@ -3576,7 +3573,7 @@ def _undo_decision(step, entry):
         entry.clear()
         entry.update(before)
         resolve._roll_back(backup, layout_before)
-        return f"Undo didn't work ({exc}). " + _move_back(moved, local_path, kept), ""
+        return f"Undo didn't work ({md_text(exc)}). " + _move_back(moved, local_path, kept), ""
     if "layout.json" not in left:
         remove_empty_folders(step.get("folders") or [])
     # A character alias was learned as part of this accept -- unlearn it.
@@ -3641,7 +3638,7 @@ def _settings_extras_md(entry):
         return ""
     lines = ["**Other keys on this entry** — kept as-is when you save:", ""]
     for key, value in extras.items():
-        lines.append(f"- `{key}`: {value}")
+        lines.append(f"- {md_code(key)}: {md_text(value)}")
     return "\n".join(lines)
 
 
@@ -3773,7 +3770,7 @@ def _respelled_key(intent, selected, keys):
 
 def _new_entry_status(text, noun):
     """The status line shown when a typed picker value becomes a new entry."""
-    return f"“{text}” isn’t in the list yet. Fill in the rest, then Save new {noun}."
+    return f"“{md_text(text)}” isn’t in the list yet. Fill in the rest, then Save new {noun}."
 
 
 def _rename_guard(intent, label, shown_label):
@@ -3788,7 +3785,7 @@ def _rename_guard(intent, label, shown_label):
     'new'/'update', and a rename whose label matches the clicked button, fall
     through (return None)."""
     if intent in ("exists", "rename_clash"):
-        return f"⚠️ {label}. Nothing saved."
+        return f"⚠️ {md_text(label)}. Nothing saved."
     if intent == "rename" and shown_label != label:
         return ("⚠️ The form changed before you clicked — check the button and "
                 "click again. Nothing saved.")
@@ -3917,20 +3914,20 @@ def on_settings_save(key_text, franchise_text, is_null, character_text, selected
     raw_after = _settings_raw()
     kept = [k for k in (raw_after.get(key) or {}) if k not in _SETTINGS_FORM_KEYS]
 
-    shown_franchise = "`null` (parsed from title)" if franchise is None else f"“{franchise}”"
+    shown_franchise = "`null` (parsed from title)" if franchise is None else f"“{md_text(franchise)}”"
     if renamed_from:
-        action = (f"Renamed **{renamed_from}** → **{key}**. Note: a rename is a "
-                  f"remove + re-add, so **{key}** now sits at the END of the file "
+        action = (f"Renamed **{md_text(renamed_from)}** → **{md_text(key)}**. Note: a rename is a "
+                  f"remove + re-add, so **{md_text(key)}** now sits at the END of the file "
                   f"rather than in its old position.")
     elif existed:
-        action = f"Updated **{key}**."
+        action = f"Updated **{md_text(key)}**."
     else:
-        action = f"Added **{key}** at the end of the file."
+        action = f"Added **{md_text(key)}** at the end of the file."
 
     detail = f"franchise = {shown_franchise}"
-    detail += f", character = “{character}”" if character else ", no character"
+    detail += f", character = “{md_text(character)}”" if character else ", no character"
     if kept:
-        detail += f". Preserved: {', '.join('`' + k + '`' for k in kept)}"
+        detail += f". Preserved: {', '.join(md_code(k) for k in kept)}"
 
     return _settings_render(
         selected=key, status=f"✅ {action} {detail}.",
@@ -3944,11 +3941,11 @@ def on_settings_delete(selected):
     raw = _settings_raw()
     if selected not in raw:
         return _settings_render(selected=None,
-                                status=f"⚠️ **{selected}** isn't in the file — nothing deleted.")
+                                status=f"⚠️ **{md_text(selected)}** isn't in the file — nothing deleted.")
     remove_subreddit_map_entry(selected)
     return _settings_render(
         selected=None, key_text="",
-        status=f"🗑️ Deleted **{selected}**.",
+        status=f"🗑️ Deleted **{md_text(selected)}**.",
     )
 
 
@@ -4006,11 +4003,11 @@ def _sync_report_md(plan):
     """
     index_note = "" if Path(sync_db_path).exists() else "  _(not built)_"
     parts = [
-        f"**Archive:** `{archive_dir}`",
-        f"**Index:** `{sync_db_path}`{index_note}",
+        f"**Archive:** {md_code(archive_dir)}",
+        f"**Index:** {md_code(sync_db_path)}{index_note}",
     ]
     if plan.scope:
-        parts.append(f"**Scope:** `{plan.scope}/`")
+        parts.append(f"**Scope:** {md_code(plan.scope + '/')}")
     parts.append(f"**Images on disk:** {plan.disk_files:,}")
     parts.append("")
     parts.append("#### Archived manifest entries")
@@ -4023,7 +4020,7 @@ def _sync_report_md(plan):
         parts.append("Apply rewrites these, and only these.")
         parts.append("")
         for item in moved_ok:
-            parts.append(f"- `{item.key}`  \n  `{item.old_rel}`  \n  → `{item.new_rel}`")
+            parts.append(f"- {md_code(item.key)}  \n  {md_code(item.old_rel)}  \n  → {md_code(item.new_rel)}")
     else:
         parts.append("_None._")
 
@@ -4035,9 +4032,9 @@ def _sync_report_md(plan):
                      "a way no rule can settle.")
         parts.append("")
         for item in attention:
-            line = f"- **[{sync.BUCKET_LABELS[item.bucket]}]** `{item.key}` (`{item.old_rel}`)"
+            line = f"- **[{sync.BUCKET_LABELS[item.bucket]}]** {md_code(item.key)} ({md_code(item.old_rel)})"
             if item.detail:
-                line += f"  \n  {item.detail}"
+                line += f"  \n  {md_text(item.detail)}"
             parts.append(line)
     else:
         parts.append("_None._")
@@ -4056,8 +4053,8 @@ def _sync_report_md(plan):
         parts.append("")
         for finding in plan.audit:
             parts.append(
-                f"- **[{finding.kind}]** {finding.franchise}: "
-                f"`{finding.alias}` → `{finding.target}`  \n  {finding.detail}"
+                f"- **[{finding.kind}]** {md_text(finding.franchise)}: "
+                f"{md_code(finding.alias)} → {md_code(finding.target)}  \n  {md_text(finding.detail)}"
             )
     else:
         parts.append("_No findings._")
@@ -4095,7 +4092,7 @@ def _sync_tab_open():
     kind, sentence = archive_dir_problem()
     if kind:
         return {
-            sync_archive_problem_md: gr.update(value=sentence, visible=True),
+            sync_archive_problem_md: gr.update(value=md_text(sentence), visible=True),
             sync_scan_btn: gr.update(interactive=False),
             sync_apply_btn: gr.update(interactive=False),
             sync_report_md: "",
@@ -4136,7 +4133,7 @@ def on_sync_scan(scope_text):
             sync_plan = None
             _sync_plan_state = None
             return _sync_render(
-                status=f"⚠️ A file couldn't be read, so nothing was scanned: {exc}",
+                status=f"⚠️ A file couldn't be read, so nothing was scanned: {md_text(exc)}",
             )
         manifest_copy = copy.deepcopy(manifest)
         layout_copy = copy.deepcopy(layout)
@@ -4188,7 +4185,7 @@ def on_sync_apply():
     except (OSError, ValueError, SystemExit) as exc:
         return _sync_render(
             report=_sync_report_md(sync_plan),
-            status=f"⚠️ A file couldn't be read, so nothing was changed: {exc}",
+            status=f"⚠️ A file couldn't be read, so nothing was changed: {md_text(exc)}",
             enable_apply=bool(sync_plan.by_bucket(sync.MOVED_OK)),
         )
     if changed or (_sync_plan_state is not None
@@ -4211,7 +4208,7 @@ def on_sync_apply():
         manifest.update(before)
         return _sync_render(
             report=_sync_report_md(plan),
-            status=f"⚠️ The manifest couldn't be saved ({exc}), so nothing was changed.",
+            status=f"⚠️ The manifest couldn't be saved ({md_text(exc)}), so nothing was changed.",
             enable_apply=bool(moved_ok),
         )
     # The plan described the archive as it was BEFORE this write, so it is spent
@@ -4224,7 +4221,7 @@ def on_sync_apply():
 
     parts = [f"#### Applied — {result.moved} archive_path(s) rewritten", ""]
     for item in moved_ok:
-        parts.append(f"- `{item.key}`  \n  `{item.old_rel}`  \n  → `{item.new_rel}`")
+        parts.append(f"- {md_code(item.key)}  \n  {md_code(item.old_rel)}  \n  → {md_code(item.new_rel)}")
     parts.append("")
     parts.append(
         f"Index re-keyed for **{result.index_updated}**, missed **{result.index_missed}**."
@@ -4352,9 +4349,9 @@ def _still_to_move_md(name, old_rel, new_rel):
     which this process does not do."""
     count = _archived_count_under(name, old_rel)
     if not count:
-        return f"No archived images are still filed under `{old_rel}/`."
-    return (f"**{count}** archived image(s) for {name} are still in `{old_rel}/`. "
-            f"Move them into `{new_rel}/` in your file browser, then open "
+        return f"No archived images are still filed under {md_code(old_rel + '/')}."
+    return (f"**{count}** archived image(s) for {md_text(name)} are still in {md_code(old_rel + '/')}. "
+            f"Move them into {md_code(new_rel + '/')} in your file browser, then open "
             f"**Manage → Sync**.")
 
 
@@ -4362,7 +4359,7 @@ def _character_counts_md(franchise):
     if not franchise:
         return f"**{len(_nested_franchises())}** series file into character folders."
     own, grouped = _character_rows(franchise)
-    return (f"**{franchise}** — {len(own)} character folder(s), "
+    return (f"**{md_text(franchise)}** — {len(own)} character folder(s), "
             f"{len(grouped)} name(s) grouped into one of them.")
 
 
@@ -4401,7 +4398,7 @@ def _make_folder(rel):
     try:
         make_archive_folder(archive_dir, rel)
     except ArchiveUnavailable as exc:
-        return (f" ⚠️ The folder `{rel}/` wasn't created: {exc}. Resolve offers to create it "
+        return (f" ⚠️ The folder {md_code(rel + '/')} wasn't created: {md_text(exc)}. Resolve offers to create it "
                 "when an image needs it.")
     return ""
 
@@ -4410,10 +4407,17 @@ def on_character_promote(franchise, name, old_folder):
     """Give `name` its own folder. `old_folder` is the folder it is grouped in
     today, and is passed from the row rather than re-derived -- the alias is
     gone by the time the status line is built."""
+    problem = folder_name_problem(name)
+    if problem:
+        return _character_render(
+            franchise,
+            status=f"⚠️ {md_text(problem)} Change this name in Settings → Character aliases first.",
+            bump=True,
+        )
     try:
         promote_character(franchise, name, layout)
     except ValueError as exc:
-        return _character_render(franchise, status=f"⚠️ {exc}", bump=True)
+        return _character_render(franchise, status=f"⚠️ {md_text(exc)}", bump=True)
 
     definition = (layout.get("franchises") or {}).get(franchise) or {}
     # The roster spelling as configured, not the caller's casing -- it is what
@@ -4423,7 +4427,7 @@ def on_character_promote(franchise, name, old_folder):
     note += _make_folder(f"{franchise}/{new_folder}")
     return _character_render(
         franchise,
-        status=(f"✅ **{name}** now has its own folder, `{franchise}/{new_folder}/`. "
+        status=(f"✅ **{md_text(name)}** now has its own folder, {md_code(f'{franchise}/{new_folder}/')}. "
                 f"{note}"),
         bump=True,
     )
@@ -4438,12 +4442,12 @@ def on_character_merge(franchise, name, into):
     if not into:
         return _character_render(
             franchise,
-            status=f"⚠️ Pick a folder to group **{name}** under first.",
+            status=f"⚠️ Pick a folder to group **{md_text(name)}** under first.",
         )
     try:
         merge_character(franchise, name, into, layout)
     except ValueError as exc:
-        return _character_render(franchise, status=f"⚠️ {exc}", bump=True)
+        return _character_render(franchise, status=f"⚠️ {md_text(exc)}", bump=True)
 
     # merge_character stores the CONFIGURED spelling of the target under the
     # name as given, so reading the alias back is how the real folder name is
@@ -4453,7 +4457,7 @@ def on_character_merge(franchise, name, into):
     note = _still_to_move_md(name, f"{franchise}/{name}", f"{franchise}/{new_folder}")
     return _character_render(
         franchise,
-        status=(f"✅ **{name}** is now grouped in `{franchise}/{new_folder}/`. "
+        status=(f"✅ **{md_text(name)}** is now grouped in {md_code(f'{franchise}/{new_folder}/')}. "
                 f"{note}"),
         bump=True,
     )
@@ -4560,9 +4564,9 @@ def _series_move_line(count, override_count, code, folder, known_root):
     on-purpose warning. Count only -- moving the files would be a write inside
     ARCHIVE_DIR, which this process never does."""
     if not count:
-        return f"No archived images are filed under `{known_root}/` for this series."
-    line = (f"**{count}** archived image(s) are in `{known_root}/` — their filenames "
-            f"end in `_{code}`. Move them into `{folder}/` in your file browser, "
+        return f"No archived images are filed under {md_code(known_root + '/')} for this series."
+    line = (f"**{count}** archived image(s) are in {md_code(known_root + '/')} — their filenames "
+            f"end in {md_code(f'_{code}')}. Move them into {md_code(folder + '/')} in your file browser, "
             f"then open **Manage → Sync**.")
     if override_count:
         line += (f" **{override_count}** of them were filed there on purpose with "
@@ -4614,29 +4618,29 @@ def on_series_preview(selected, folder):
     try:
         report = preview_series_promotion(layout, code, selected, folder, tags, series_aliases)
     except ValueError as exc:
-        return _series_render(selected, folder, preview=f"⚠️ {exc}")
+        return _series_render(selected, folder, preview=f"⚠️ {md_text(exc)}")
 
     dest = report["folder"]
     lines = []
     if report["created"]:
-        lines.append(f"A new folder **`{dest}/`** will be created.")
+        lines.append(f"A new folder **{md_code(dest + '/')}** will be created.")
     else:
-        lines.append(f"The existing folder **`{dest}/`** will be used.")
+        lines.append(f"The existing folder **{md_code(dest + '/')}** will be used.")
 
     if report["aliases_added"]:
-        spellings = ", ".join(f"**{key}**" for key, _ in report["aliases_added"])
+        spellings = ", ".join(f"**{md_text(key)}**" for key, _ in report["aliases_added"])
         lines.append(f"These spellings will file there from now on: {spellings}.")
     else:
         lines.append("No new spellings needed — they already file there.")
 
     if report["skipped"]:
-        left = "; ".join(f"**{tag}** ({reason})" for tag, reason in report["skipped"])
+        left = "; ".join(f"**{md_text(tag)}** ({md_text(reason)})" for tag, reason in report["skipped"])
         lines.append(f"Left alone: {left}.")
 
     known_root = (layout.get("special_folders") or {}).get("others_known_series") or ""
     lines.append(_series_move_line(archived_in_known, override_count, code, dest, known_root))
     if code:
-        lines.append(f"The `{code} = {selected}` legend line is kept, so already-filed "
+        lines.append(f"The {md_code(f'{code} = {selected}')} legend line is kept, so already-filed "
                      "images keep decoding.")
 
     return _series_render(selected, folder, preview="\n\n".join(lines))
@@ -4658,13 +4662,13 @@ def on_series_apply(selected, folder, confirm):
     try:
         report = promote_series(code, selected, folder, tags, layout, series_aliases)
     except ValueError as exc:
-        return _series_render(selected, folder, status=f"⚠️ {exc}")
+        return _series_render(selected, folder, status=f"⚠️ {md_text(exc)}")
 
     dest = report["folder"]
     known_root = (layout.get("special_folders") or {}).get("others_known_series") or ""
     move = _series_move_line(archived_in_known, override_count, code, dest, known_root)
     return _series_render(
-        status=f"✅ Future **{selected}** images now file to `{dest}/`. {move}{_make_folder(dest)}"
+        status=f"✅ Future **{md_text(selected)}** images now file to {md_code(dest + '/')}. {move}{_make_folder(dest)}"
     )
 
 
@@ -4687,11 +4691,11 @@ def on_series_create(name, confirm):
     try:
         create_series(name, layout)
     except ValueError as exc:
-        return _create_series_render(name, status=f"⚠️ {exc}")
+        return _create_series_render(name, status=f"⚠️ {md_text(exc)}")
     stripped = (name or "").strip()
     return _create_series_render(
-        status=(f"✅ Future images tagged exactly **{stripped}** now file to "
-                f"`{stripped}/`. Other spellings can be added under "
+        status=(f"✅ Future images tagged exactly **{md_text(stripped)}** now file to "
+                f"{md_code(stripped + '/')}. Other spellings can be added under "
                 "**Settings → Franchise aliases**." + _make_folder(stripped))
     )
 
@@ -4726,7 +4730,7 @@ def _fa_caution(folder, is_null):
         return ""
     if _fa_folder_exists(folder):
         return ""
-    return (f"⚠️ No franchise folder **{folder}** exists in layout yet — this alias "
+    return (f"⚠️ No franchise folder **{md_text(folder)}** exists in layout yet — this alias "
             f"won't route anything until that folder is created. (A null alias is "
             f"always fine.)")
 
@@ -4797,6 +4801,10 @@ def on_fa_save(key_text, folder_text, is_null, selected, shown_label=None):
                                  "no folder yet).")
     else:
         folder = folder_text
+        problem = folder_path_problem(folder)
+        if problem:
+            return _fa_render(selected=selected, key_text=key_text,
+                              status=f"⚠️ {md_text(problem)} Nothing saved.")
 
     intent, label, _v, _i = _form_intent(
         selected, key_text, sorted(_fa_table()), same_series_name, "franchise alias")
@@ -4812,9 +4820,9 @@ def on_fa_save(key_text, folder_text, is_null, selected, shown_label=None):
                          respell=_respelled_key(intent, selected, sorted(_fa_table())))
     stored_key = lookup_ci(_fa_table(), key)[0] or key
 
-    shown = "`null` (no folder yet)" if folder is None else f"→ **{folder}**"
-    action = (f"Renamed **{renamed_from}** → **{stored_key}**" if renamed_from
-              else f"Saved **{stored_key}**")
+    shown = "`null` (no folder yet)" if folder is None else f"→ **{md_text(folder)}**"
+    action = (f"Renamed **{md_text(renamed_from)}** → **{md_text(stored_key)}**" if renamed_from
+              else f"Saved **{md_text(stored_key)}**")
     return _fa_render(selected=stored_key, status=f"✅ {action} {shown}.")
 
 
@@ -4823,9 +4831,9 @@ def on_fa_delete(selected):
         return _fa_render(selected=None, status="⚠️ Nothing selected — nothing deleted.")
     if selected not in _fa_table():
         return _fa_render(selected=None,
-                          status=f"⚠️ **{selected}** isn't in the table — nothing deleted.")
+                          status=f"⚠️ **{md_text(selected)}** isn't in the table — nothing deleted.")
     remove_franchise_alias(selected, layout)
-    return _fa_render(selected=None, key_text="", status=f"🗑️ Deleted **{selected}**.")
+    return _fa_render(selected=None, key_text="", status=f"🗑️ Deleted **{md_text(selected)}**.")
 
 
 # ---------------------------------------------------------------------------
@@ -4853,8 +4861,8 @@ def _ca_impact(folder, variant):
     count = _archived_count_under(variant, folder)
     if not count:
         return ""
-    return (f"ℹ️ **{count}** archived image(s) tagged “{variant}” are already filed "
-            f"under `{folder}/`. Changing this alias only affects images filed "
+    return (f"ℹ️ **{count}** archived image(s) tagged “{md_text(variant)}” are already filed "
+            f"under {md_code(folder + '/')}. Changing this alias only affects images filed "
             f"from now on.")
 
 
@@ -4866,7 +4874,7 @@ def _ca_render(folder=None, selected=None, status="", key_text=None, impact=""):
     has = bool(valid_folder) and selected in aliases
     canonical = aliases.get(selected, "") if has else ""
     if valid_folder:
-        count = f"**{valid_folder}** — {len(variants)} character alias(es)."
+        count = f"**{md_text(valid_folder)}** — {len(variants)} character alias(es)."
     else:
         count = f"**{len(folders)}** series file into character folders."
     box = key_text if key_text is not None else (selected or "")
@@ -4926,13 +4934,17 @@ def on_ca_save(folder, key_text, canonical_text, selected, shown_label=None):
     # would route every franchise-only tag into one character.
     if normalize_name_key(key) == normalize_name_key(folder):
         return _ca_render(folder=folder, selected=selected, key_text=key_text,
-                          status=(f"🚫 **{key}** is the series’ own name — saving it as a "
-                                  f"character alias would file every **{folder}** image "
+                          status=(f"🚫 **{md_text(key)}** is the series’ own name — saving it as a "
+                                  f"character alias would file every **{md_text(folder)}** image "
                                   f"into one character folder. Nothing saved."))
     canonical = (canonical_text or "").strip()
     if not canonical:
         return _ca_render(folder=folder, selected=selected, key_text=key_text,
                           status="⚠️ Target folder is empty — nothing saved.")
+    problem = folder_path_problem(canonical)
+    if problem:
+        return _ca_render(folder=folder, selected=selected, key_text=key_text,
+                          status=f"⚠️ {md_text(problem)} Nothing saved.")
 
     intent, label, _v, _i = _form_intent(
         selected, key_text, sorted(_ca_aliases(folder)), _name_same, "character alias")
@@ -4947,9 +4959,9 @@ def on_ca_save(folder, key_text, canonical_text, selected, shown_label=None):
         remove_character_alias(folder, renamed_from, layout)
     save_character_alias(folder, key, canonical, layout)
 
-    action = (f"Renamed **{renamed_from}** → **{key}**" if renamed_from else f"Saved **{key}**")
+    action = (f"Renamed **{md_text(renamed_from)}** → **{md_text(key)}**" if renamed_from else f"Saved **{md_text(key)}**")
     return _ca_render(folder=folder, selected=key,
-                      status=f"✅ {action} — files under **{canonical}** in {folder}.")
+                      status=f"✅ {action} — files under **{md_text(canonical)}** in {md_text(folder)}.")
 
 
 def on_ca_delete(folder, selected):
@@ -4957,9 +4969,9 @@ def on_ca_delete(folder, selected):
         return _ca_render(folder=folder, status="⚠️ Nothing selected — nothing deleted.")
     if selected not in _ca_aliases(folder):
         return _ca_render(folder=folder,
-                          status=f"⚠️ **{selected}** isn't an alias in {folder} — nothing deleted.")
+                          status=f"⚠️ **{md_text(selected)}** isn't an alias in {md_text(folder)} — nothing deleted.")
     remove_character_alias(folder, selected, layout)
-    return _ca_render(folder=folder, key_text="", status=f"🗑️ Deleted **{selected}**.")
+    return _ca_render(folder=folder, key_text="", status=f"🗑️ Deleted **{md_text(selected)}**.")
 
 
 # ---------------------------------------------------------------------------
@@ -5039,8 +5051,8 @@ def on_sa_save(key_text, canonical_text, selected, shown_label=None):
         key, canonical, respell=_respelled_key(intent, selected, sorted(load_series_aliases())))
     _refresh_series_aliases()
     stored_key = lookup_ci(saved_aliases, key)[0] or key
-    action = (f"Renamed **{renamed_from}** → **{stored_key}**" if renamed_from else f"Saved **{stored_key}**")
-    return _sa_render(selected=stored_key, status=f"✅ {action} → **{canonical}**.")
+    action = (f"Renamed **{md_text(renamed_from)}** → **{md_text(stored_key)}**" if renamed_from else f"Saved **{md_text(stored_key)}**")
+    return _sa_render(selected=stored_key, status=f"✅ {action} → **{md_text(canonical)}**.")
 
 
 def on_sa_delete(selected):
@@ -5048,10 +5060,10 @@ def on_sa_delete(selected):
         return _sa_render(selected=None, status="⚠️ Nothing selected — nothing deleted.")
     if selected not in load_series_aliases():
         return _sa_render(selected=None,
-                          status=f"⚠️ **{selected}** isn't in the table — nothing deleted.")
+                          status=f"⚠️ **{md_text(selected)}** isn't in the table — nothing deleted.")
     remove_series_alias(selected)
     _refresh_series_aliases()
-    return _sa_render(selected=None, key_text="", status=f"🗑️ Deleted **{selected}**.")
+    return _sa_render(selected=None, key_text="", status=f"🗑️ Deleted **{md_text(selected)}**.")
 
 
 # ---------------------------------------------------------------------------
@@ -5145,15 +5157,20 @@ def on_sn_save(code_text, full_text, selected, shown_label=None):
     if not code:
         return _sn_render(selected=selected, code_text=code_text, full_text=full_text,
                           status="⚠️ Code is empty — nothing saved.")
+    problem = shortname_code_problem(code)
+    if problem:
+        return _sn_render(selected=selected, code_text=code_text, full_text=full_text,
+                          status=f"⚠️ {md_text(problem)} Nothing saved.")
     path = _sn_path()
     fulls = [f for _c, f in _sn_entries()]
     intent, label, _v, _i = _form_intent(
         selected, full_text, fulls, same_series_name, "shortname")
     respell = _respelled_key(intent, selected, fulls)
-    collision = find_shortname_collision(path, code, respell or full)
+    collision = find_shortname_collision(
+        path, code, respell or full, renaming=selected if intent == "rename" else None)
     if collision:
         return _sn_render(selected=selected, code_text=code_text, full_text=full_text,
-                          status=(f"⚠️ Code **{code}** is already used by “{collision}”. "
+                          status=(f"⚠️ Code **{md_text(code)}** is already used by “{md_text(collision)}”. "
                                   f"Pick a different code — nothing saved."))
     # Identity is full_name, so a changed full name is a rename: drop the old
     # line first, or the file keeps both under two codes.
@@ -5171,18 +5188,18 @@ def on_sn_save(code_text, full_text, selected, shown_label=None):
                           status="⚠️ The save didn't persist to disk — check the shortname file path.")
     found = _sn_find(full)
     stored_full = found[1] if found else full
-    action = (f"Renamed “{renamed_from}” → " if renamed_from else "Saved ")
-    return _sn_render(selected=stored_full, status=f"✅ {action}**{code} = {stored_full}**.")
+    action = (f"Renamed “{md_text(renamed_from)}” → " if renamed_from else "Saved ")
+    return _sn_render(selected=stored_full, status=f"✅ {action}**{md_text(f'{code} = {stored_full}')}**.")
 
 
 def on_sn_delete(selected):
     if not selected:
         return _sn_render(selected=None, status="⚠️ Nothing selected — nothing deleted.")
     if _sn_find(selected) is None:
-        return _sn_render(selected=None, status=f"⚠️ “{selected}” isn't in the file — nothing deleted.")
+        return _sn_render(selected=None, status=f"⚠️ “{md_text(selected)}” isn't in the file — nothing deleted.")
     remove_shortname_entry(_sn_path(), selected)
     _refresh_shortname_entries()
-    return _sn_render(selected=None, code_text="", full_text="", status=f"🗑️ Deleted “{selected}”.")
+    return _sn_render(selected=None, code_text="", full_text="", status=f"🗑️ Deleted “{md_text(selected)}”.")
 
 
 # delete_cache=(freq, age): sweep every `freq`s, drop served-file copies older
@@ -5727,7 +5744,7 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
           )
           for name in own:
               with gr.Row(equal_height=True):
-                  gr.Markdown(f"**{name}**")
+                  gr.Markdown(f"**{md_text(name)}**")
                   target = gr.Dropdown(
                       # The row's own name is excluded, so merge_character's
                       # self-merge ValueError is unreachable from the UI.
@@ -5745,7 +5762,7 @@ with gr.Blocks(title="Oshiire", analytics_enabled=False, delete_cache=(86400, 86
               gr.Markdown("_Nothing is grouped in this series._")
           for name, folder in grouped:
               with gr.Row(equal_height=True):
-                  gr.Markdown(f"**{name}** — grouped in `{folder}/`")
+                  gr.Markdown(f"**{md_text(name)}** — grouped in {md_code(folder + '/')}")
                   gr.Button("Give it its own folder", size="sm").click(
                       # `folder` is captured now because the alias that names it
                       # is gone by the time the status line is built.
@@ -6508,10 +6525,13 @@ def launch_app(inbrowser=True, block=True) -> str:
         allowed_paths=allowed_paths,
         blocked_paths=blocked_paths,
         prevent_thread_lock=True,
+        # Refuses requests from other websites, and keeps archive files from
+        # opening as pages. The userscript is meant to be opened.
+        app_kwargs=webguard.app_kwargs(inline_paths=[_USERSCRIPT_PATH]),
     )
     startup_timing.mark("server up")
     try:
-        record_port(demo.server_port)
+        record_port(demo.server_port, opens_tab=bool(inbrowser))
     except Exception:
         pass  # a missing port record only costs the second-launch "open its tab"
     # Browser mode: no OS window watches this server, so arm the idle watchdog.

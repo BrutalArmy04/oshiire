@@ -6,7 +6,20 @@ All notable changes to Oshiire are listed here. The format follows
 
 ## [Unreleased]
 
+### Security
+- Text from Reddit (titles, subreddits, links and names taken from them) is now shown exactly as written in Review, Resolve and Manage. Before, a title could load images from other sites or cover the page, and a title like `<Sensei> <3` looked blank. Only links to reddit.com can be clicked.
+- Other websites open in your browser can no longer send requests to Oshiire's local server, or read from it through a domain name that points to your computer.
+- Files in your archive that could run as a web page, such as `.html` and `.svg`, are now downloaded instead of opened. Images, video, audio and fonts still open.
+- Image downloads only go to public http and https addresses, checked again on every redirect. Your Reddit username is sent only to Reddit's own sites.
+- Nothing is filed outside your archive folder. If a setting such as a franchise alias leads out of it, the image is flagged and Resolve names the setting. Settings and Character Folders also refuse folder names that can't be used.
+- Your Reddit login is only ever sent to `https://old.reddit.com`, and it is now also hidden in `data/oshiire.log`, including when it is quoted or URL-encoded.
+- AI tagging no longer contacts Hugging Face once the model is downloaded, and Gradio's and Hugging Face's usage reporting is off everywhere.
+
 ### Fixed
+- A link that returns a web page or another file that isn't an image is now recorded as a failed download instead of appearing in Review. Checking your whole saved list tries such a link 5 times in total, then stops.
+- Images are saved under a normal image extension, whatever the link ends with, and a post with an invalid id is skipped and reported instead of stopping the run.
+- Opening Oshiire a second time while the first copy is still starting no longer opens two browser tabs.
+- Settings: a shortname can be renamed to a different series and keep its code.
 - AI tagging now shows live progress while it works, saves every 25 images and at the end (keeping finished work if interrupted or if the model fails, and saving nothing when there is nothing to tag), and skips unreadable image files with a log message instead of stopping the run.
 - After an Ingest that finds nothing new, the "about 1,000 posts" hint and "Free up space" button now appear only when the walk read your whole saved list and it held 950 items or more (counting saved comments too, not promoted posts). Otherwise it says "Done. Nothing new to review." and hides that button.
 - AI tagging no longer lists the same character twice when the model returns both a bare tag and a franchise-qualified tag, without using up group-character slots or losing the franchise. Review also drops duplicate lines in the character box when you accept older entries.

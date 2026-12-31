@@ -21,12 +21,15 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import notelemetry  # noqa: F401  (before gradio)
 import gradio as gr
 from dotenv import load_dotenv
 from PIL import Image, ImageOps
 from starlette.exceptions import StarletteDeprecationWarning
 
+import config
 import fsutil
+import webguard
 from manifest import load_manifest
 
 warnings.filterwarnings("ignore", category=StarletteDeprecationWarning)
@@ -285,11 +288,13 @@ def build_ui(show_title=True):
 
 
 if __name__ == "__main__":
-    with gr.Blocks(title="Oshiire history") as demo:
+    with gr.Blocks(title="Oshiire history", analytics_enabled=False) as demo:
         _outputs, _open = build_ui()
         demo.load(fn=_open, outputs=_outputs)
     # Archived thumbnails are read from ARCHIVE_DIR, outside the project tree;
     # Gradio serves only cwd/temp by default and raises InvalidPathError
     # otherwise. Read-only -- this UI never writes there.
     allowed_paths = [str(archive_dir)] if archive_dir else []
-    demo.launch(css=CUSTOM_CSS, inbrowser=True, allowed_paths=allowed_paths)
+    demo.launch(css=CUSTOM_CSS, inbrowser=True,
+                allowed_paths=allowed_paths, blocked_paths=config.blocked_paths(),
+                app_kwargs=webguard.app_kwargs())

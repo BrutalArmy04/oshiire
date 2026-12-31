@@ -29,6 +29,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import unquote
 
 from dotenv import dotenv_values
 
@@ -181,9 +182,40 @@ def secret_values():
     for part in cookie.split(";"):
         if "=" in part:
             value = part.split("=", 1)[1].strip()
-            if value:
-                secrets.append(value)
+            for form in (value, value.strip("\"'")):
+                secrets += [form, unquote(form)]
     return sorted({s for s in secrets if len(s) >= _MIN_SECRET_LEN}, key=len, reverse=True)
+
+
+def secret_watcher():
+    """A secret_values() for a caller that asks on every log line: the files are
+    read again only when one of them, or the environment, has changed."""
+    seen = values = None
+
+    def current():
+        nonlocal seen, values
+        stamps = []
+        for _, path in source_files():
+            try:
+                info = path.stat()
+                stamps.append((str(path), info.st_mtime_ns, info.st_size))
+            except OSError:
+                stamps.append((str(path), None, None))
+        stamps.append([os.environ.get(key) for key in CONFIG_KEYS])
+        if stamps != seen:
+            values = secret_values()
+            seen = stamps
+        return values
+
+    return current
+
+
+def blocked_paths():
+    """The settings files gradio must never serve, as absolute paths: both .env
+    files and data/config.env. For demo.launch(blocked_paths=...)."""
+    paths = [path for _, path in source_files()]
+    paths.append(datahome.APP_DIR / ".env")  # always, even if config read another app dir
+    return list(dict.fromkeys(str(Path(path).absolute()) for path in paths))
 
 
 def summary():

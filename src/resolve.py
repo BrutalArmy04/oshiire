@@ -18,14 +18,18 @@ import threading
 import warnings
 from pathlib import Path
 
+import notelemetry  # noqa: F401  (before gradio)
 import gradio as gr
 from dotenv import load_dotenv
 from starlette.exceptions import StarletteDeprecationWarning
 
+import config
 import fsutil
 import jobs
+import webguard
 from archive import get_archive_dir, plan_moves, route_entry
-from manifest import MANIFEST_PATH, display_permalink, load_manifest, save_manifest
+from manifest import MANIFEST_PATH, load_manifest, save_manifest
+from mdsafe import md_code, md_text, permalink_md
 from shortname import (
     LAYOUT_PATH,
     SERIES_ALIASES_PATH,
@@ -90,6 +94,7 @@ FLAG_CATEGORY_ORDER = {
     "needs_folder": 1,
     "needs_shortname": 2,
     "missing_directory": 3,
+    "outside_archive": 3,
 }
 
 # ARCHIVE_DIR is read SOFTLY at import (like review.py does) rather than through
@@ -246,7 +251,7 @@ def _refusal(page, answers_question):
     try:
         refresh_if_changed()
     except (OSError, ValueError, SystemExit) as exc:
-        return f"A file couldn't be read, so nothing was changed: {exc}"
+        return f"A file couldn't be read, so nothing was changed: {md_text(exc)}"
     if _rows_from != _rows_state():
         shown = _current_row()
         _recompute()
@@ -303,7 +308,7 @@ def _apply(row, kind, change, folder=None, status="", **extra):
         entry.update(entry_before)
         _roll_back(backup, layout_before)
         remove_empty_folders(made)
-        return _render_current(f"Nothing was changed: {exc}")
+        return _render_current(f"Nothing was changed: {md_text(exc)}")
 
     layout_change = layout_edit(layout_before, layout)
     fields = {name: [name in entry_before, entry_before.get(name), name in entry, copy.deepcopy(entry.get(name))]
@@ -448,16 +453,16 @@ def _render_current(status=""):
     header = f"Resolving {current_index + 1} of {len(rows)} ({flag_reason})"
     local_path = entry.get("local_path")
     image_path = str(Path(local_path).resolve()) if local_path else None
-    title_md = f"### {entry.get('title', '')}"
+    title_md = f"### {md_text(entry.get('title'))}"
     # Display-only host normalization; the manifest keeps its own spelling
     # (see manifest.display_permalink).
-    permalink = display_permalink(entry.get("permalink", ""))
+    permalink = permalink_md(entry.get("permalink"))
     meta_md = (
-        f"**Subreddit:** r/{entry.get('subreddit', '')}  \n"
-        f"**Link:** [{permalink}]({permalink})  \n"
-        f"**Franchise:** {', '.join(entry.get('franchise') or []) or '-'} · "
-        f"**Character(s):** {', '.join(entry.get('character_guess') or []) or '-'}  \n"
-        f"**Flag:** {row['flag_detail']}"
+        f"**Subreddit:** r/{md_text(entry.get('subreddit'))}  \n"
+        f"**Link:** {permalink}  \n"
+        f"**Franchise:** {md_text(', '.join(entry.get('franchise') or [])) or '-'} · "
+        f"**Character(s):** {md_text(', '.join(entry.get('character_guess') or [])) or '-'}  \n"
+        f"**Flag:** {md_text(row['flag_detail'])}"
     )
 
     # known_series_override_unresolved belongs here too: the entry is marked
@@ -485,7 +490,7 @@ def _render_current(status=""):
         char_tag = _character_tag(entry)
 
     character_context = (
-        f"**Character:** {char_tag or '(none tagged)'}  in franchise **{folder_name}**"
+        f"**Character:** {md_text(char_tag or '(none tagged)')}  in franchise **{md_text(folder_name)}**"
         if is_character_flag else ""
     )
 
@@ -522,7 +527,7 @@ def _render_current(status=""):
         gr.update(visible=True),
         page_token(),
         gr.update(elem_classes=[] if is_directory_flag else ["page-hidden"]),
-        f"**This folder doesn't exist yet:** `{archive_dir / row['dest_dir']}`" if is_directory_flag else "",
+        f"**This folder doesn't exist yet:** {md_code(archive_dir / row['dest_dir'])}" if is_directory_flag else "",
         *other_buttons,
     )
 
@@ -531,11 +536,11 @@ def _learn_prompt_md():
     if pending_alias is None:
         return ""
     return (
-        f"Selected: **{pending_alias['code']}  --  {pending_alias['canonical']}**\n\n"
-        f"Save **'{pending_alias['variant']}'** as an alternate name for "
-        f"**'{pending_alias['canonical']}'**?\n\n"
+        f"Selected: **{md_text(pending_alias['code'])}  --  {md_text(pending_alias['canonical'])}**\n\n"
+        f"Save **'{md_text(pending_alias['variant'])}'** as an alternate name for "
+        f"**'{md_text(pending_alias['canonical'])}'**?\n\n"
         "Saving teaches it permanently -- every future image tagged "
-        f"'{pending_alias['variant']}' routes itself. "
+        f"'{md_text(pending_alias['variant'])}' routes itself. "
         "Not saving retags just this one image and learns nothing."
     )
 
@@ -670,12 +675,12 @@ def on_create_new_folder(new_name, style):
         return _render_current("Enter a folder name first.")
     problem = folder_name_problem(new_name)
     if problem:
-        return _render_current(problem)
+        return _render_current(md_text(problem))
     if style == "shortname":
         return _render_current("Pick 'flat' or 'nested', or use the shortname box below instead.")
     existing_folder, _ = lookup_ci(layout.get("franchises", {}), new_name)
     if existing_folder is not None:
-        return _render_current(f"'{existing_folder}' already exists in layout.json -- use 'map to existing folder' instead.")
+        return _render_current(f"'{md_text(existing_folder)}' already exists in layout.json -- use 'map to existing folder' instead.")
 
     tag = (row["entry"].get("franchise") or [None])[0]
 
@@ -739,16 +744,16 @@ def on_create_character_folder(folder_name_text):
     final_name = (folder_name_text or "").strip() or (char_tag or "").strip()
     problem = folder_name_problem(final_name)
     if problem:
-        return _render_current(problem)
+        return _render_current(md_text(problem))
     group = layout.get("group_subfolder", "Others_Group")
     if group and final_name.casefold() == group.casefold():
         return _render_current(
-            f"'{group}' is the group folder in {folder_name} -- use 'Route to {group}' instead."
+            f"'{md_text(group)}' is the group folder in {md_text(folder_name)} -- use 'Route to {md_text(group)}' instead."
         )
     alias_target = find_character_alias_match(folder_name, franchise_def, final_name, layout)
     if alias_target is not None:
         return _render_current(
-            f"'{final_name}' is already an alternate name for '{alias_target}' in {folder_name}. "
+            f"'{md_text(final_name)}' is already an alternate name for '{md_text(alias_target)}' in {md_text(folder_name)}. "
             f"Use 'map alias to selected character' instead of creating a second folder."
         )
     # A needs_folder flag already proves neither name order matched (archive.py's
@@ -762,11 +767,11 @@ def on_create_character_folder(folder_name_text):
     if existing is not None:
         if is_reversed:
             return _render_current(
-                f"'{existing}' already exists in {folder_name} -- same name, reversed order. "
+                f"'{md_text(existing)}' already exists in {md_text(folder_name)} -- same name, reversed order. "
                 f"Use 'map alias to selected character' instead of creating a second folder."
             )
         return _render_current(
-            f"'{existing}' already exists in {folder_name}. "
+            f"'{md_text(existing)}' already exists in {md_text(folder_name)}. "
             f"Use 'map alias to selected character' instead of creating a second folder."
         )
 
@@ -872,7 +877,7 @@ def on_save_shortname(code_text):
         return _render_current("Enter a shortname code first.")
     problem = shortname_code_problem(code)
     if problem:
-        return _render_current(problem)
+        return _render_current(md_text(problem))
 
     # Same/matching series may already have an entry under a stricter-looking
     # string (e.g. tag "NIKKE" vs file entry "NIKKE = NIKKE The Goddess of
@@ -891,7 +896,7 @@ def on_save_shortname(code_text):
 
     collision = find_shortname_collision(shortname_path, code, tag)
     if collision:
-        return _render_current(f"Code '{code}' is already used by '{collision}'. Pick a different code.")
+        return _render_current(f"Code '{md_text(code)}' is already used by '{md_text(collision)}'. Pick a different code.")
 
     def change(entry):
         edit = {"op": "shortname", "path": str(shortname_path), "code": code, "full": tag,
@@ -951,7 +956,7 @@ def on_undo():
         entry.clear()
         entry.update(entry_before)
         _roll_back(backup, layout_before)
-        return _render_current(f"Undo didn't work, and nothing was changed: {exc}")
+        return _render_current(f"Undo didn't work, and nothing was changed: {md_text(exc)}")
     last_action = None
     remove_empty_folders(action["folders"])
     shortname_entries[:] = load_shortname_map(layout)
@@ -1134,7 +1139,8 @@ if __name__ == "__main__":
     # Strict validation for the standalone process: a misconfigured archive
     # fails fast here with a clear message, unlike the soft import above.
     archive_dir = get_archive_dir()
-    with gr.Blocks(title="Oshiire resolve flags") as demo:
+    with gr.Blocks(title="Oshiire resolve flags", analytics_enabled=False) as demo:
         _outputs, _open = build_ui()
         demo.load(fn=_open, outputs=_outputs)
-    demo.launch(css=CUSTOM_CSS, inbrowser=True)
+    demo.launch(css=CUSTOM_CSS, inbrowser=True,
+                blocked_paths=config.blocked_paths(), app_kwargs=webguard.app_kwargs())

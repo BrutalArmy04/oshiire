@@ -59,7 +59,7 @@ def display_permalink(url: str) -> str:
     """
     try:
         parts = urlsplit(url)
-        host = parts.hostname
+        host, port = parts.hostname, parts.port
     except ValueError:
         return url
     if not host:
@@ -68,8 +68,8 @@ def display_permalink(url: str) -> str:
     if host != "reddit.com" and not host.endswith(".reddit.com"):
         return url
     netloc = DISPLAY_REDDIT_HOST
-    if parts.port is not None:
-        netloc = f"{netloc}:{parts.port}"
+    if port is not None:
+        netloc = f"{netloc}:{port}"
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 

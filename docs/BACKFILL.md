@@ -631,7 +631,7 @@ These look alike in the summary and mean different things:
 | `dead` / `forbidden` | HTTP 403 — restricted or quarantined subreddit. Terminal. | No |
 | `dead` / `fetch_failed` | Fetch never completed. **Says nothing about the post.** | **Yes — `--retry-failed`** |
 | `tombstone` | Downloaded fine, but the image is a host's "removed" placeholder. | No, but the source link is in the log |
-| `failed` | Download or hash failed after the fetch reached the post. | Sometimes; re-run the row with `--offset` |
+| `failed` | Download or hash failed after the fetch reached the post, the link wasn't an image, or the row's post id is invalid. | Sometimes; re-run the row with `--offset` |
 
 Only `fetch_failed` is automatically re-queued. `failed` and `fetch_failed` also
 keep a post *out* of the unsave whitelist for good. Of the other rows, only

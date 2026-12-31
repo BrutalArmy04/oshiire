@@ -89,6 +89,37 @@ class SingleInstanceTest(unittest.TestCase):
         self.assertEqual(self._probe(), "GOT")  # free again
 
 
+class LockFileFormatTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.lock = Path(tmp.name) / "oshiire.lock"
+
+    def test_three_words_in_one_write(self):
+        for opens_tab, word in ((True, "tab"), (False, "no-tab")):
+            with self.subTest(opens_tab=opens_tab):
+                self.lock.touch()
+                instance.record_port(7860, self.lock, pid=42, opens_tab=opens_tab)
+                self.assertEqual(self.lock.read_text(encoding="utf-8").split(), ["7860", "42", word])
+                self.assertEqual(instance.read_lock_info(self.lock), (7860, 42))
+                self.assertIs(instance.read_opens_tab(self.lock), opens_tab)
+
+    def test_an_older_copy_can_read_it(self):
+        instance.record_port(7860, self.lock, pid=42, opens_tab=True)
+        # What 1.2.0's read_lock_info does with the text.
+        parts = self.lock.read_text(encoding="utf-8").split()
+        self.assertEqual((int(parts[0]), int(parts[1]) if len(parts) > 1 else None), (7860, 42))
+
+    def test_unknown_in_older_empty_missing_and_odd_files(self):
+        self.assertIsNone(instance.read_opens_tab(self.lock))
+        for text in ("7860 42", "7860", "", "7860 42 maybe"):
+            with self.subTest(text=text):
+                self.lock.write_text(text, encoding="utf-8")
+                self.assertIsNone(instance.read_opens_tab(self.lock))
+        instance.record_port(7860, self.lock, pid=42)
+        self.assertIsNone(instance.read_opens_tab(self.lock))
+
+
 class ReviewSingleInstanceTest(unittest.TestCase):
     """`python review.py` must refuse to start a second copy: when the single-
     instance lock is already held it prints the guidance and exits 1 instead of

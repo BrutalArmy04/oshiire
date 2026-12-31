@@ -1,4 +1,5 @@
 """Resolve: the same page checks, folders that get made, and flags that really clear."""
+import html
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -36,7 +37,7 @@ class FoldersTest(ResolveCase):
         self.go_to("t3_p1")
         self.assertEqual(self.shown(), ("t3_p1", "missing_directory"))
         out = self.quiet(self.resolve._render_current)
-        self.assertTrue(any(isinstance(v, str) and str(self.tmp / "archive" / "Gone Folder") in v for v in out))
+        self.assertTrue(any(isinstance(v, str) and str(self.tmp / "archive" / "Gone Folder") in html.unescape(v) for v in out))
         self.solve("create_missing_folder")
         self.assertTrue(Path("archive/Gone Folder").is_dir())
         self.assertNotIn("t3_p1", [r["post_id"] for r in self.resolve.rows])
@@ -65,7 +66,8 @@ class FoldersTest(ResolveCase):
         self.assertNotIn("missing_directory", [r["flag_reason"] for r in self.resolve.rows])
         before = self.config_bytes()
         self.go_to("t3_p2")
-        self.assertIn("isn't reachable", self.solve("create_new_folder", "Brand New", "flat")[STATUS])
+        self.assertIn("isn't reachable",
+                      html.unescape(self.solve("create_new_folder", "Brand New", "flat")[STATUS]))
         self.assertEqual(self.config_bytes(), before)
         self.assertFalse(gone.exists())
 

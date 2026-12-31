@@ -633,6 +633,55 @@ class RetryFailedTest(WalkBase):
         self.assertIn("t3_g_2", self.err)
         self.assertIn("no stored image address", self.err)
 
+    def test_a_link_that_is_never_an_image_settles(self):
+        page = self.not_an_image()
+        m = {}
+        with mock.patch.object(ingest, "download_image", side_effect=page) as download:
+            with self.pages(rows("t3_a")), contextlib.redirect_stderr(io.StringIO()):
+                self.walk(m)
+            self.assertEqual((m["t3_a"]["status"], m["t3_a"]["not_image_tries"]), ("download_failed", 1))
+            self.assertIn("web page", m["t3_a"]["reason"])
+            for _ in range(10):
+                self.full(m, row("t3_a"))
+        self.assertEqual(download.call_count, ingest.MAX_NOT_IMAGE_TRIES)
+        self.assertEqual(ingest.MAX_NOT_IMAGE_TRIES, 5)
+        self.assertEqual(m["t3_a"]["status"], "download_failed")
+
+    @staticmethod
+    def not_an_image():
+        from imagefetch import DownloadRefused
+        return DownloadRefused("the link returned a web page, not an image", permanent=True)
+
+    def test_network_errors_never_count_and_success_clears_the_count(self):
+        m = self.failed(not_image_tries=3)
+        with mock.patch.object(ingest, "download_image", side_effect=OSError("offline")):
+            for _ in range(8):
+                self.full(m, row("t3_a"))
+        self.assertEqual(m["t3_a"]["not_image_tries"], 3)
+        self.full(m, row("t3_a"))
+        self.assertEqual(m["t3_a"]["status"], "pending_review")
+        self.assertNotIn("not_image_tries", m["t3_a"])
+
+    def test_a_settled_gallery_image_is_not_tried_again(self):
+        m = self.failed("t3_g_2", "t3_g", image_index=2, image_url="https://i.redd.it/2.jpg", not_image_tries=5)
+        self.full(m, row("t3_g", *self.GALLERY))
+        self.assertEqual(self.downloaded, [])
+
+    def test_an_invalid_post_id_is_reported_and_the_rest_are_filed(self):
+        bad = {**row("t3_a"), "post_id": "t3_../../x"}
+        m = {}
+        with self.pages([bad, row("t3_b")]), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.walk(m)
+        self.assertEqual(list(m), ["t3_b"])
+        self.assertIn("invalid id", err.getvalue())
+
+    def test_the_extension_comes_from_the_path(self):
+        m = {}
+        with self.pages([row("t3_a", "https://i.redd.it/a.png?x=1#b.exe"),
+                         row("t3_b", "https://i.redd.it/b.php")]):
+            self.walk(m)
+        self.assertEqual([Path(e["local_path"]).name for e in m.values()], ["t3_a.png", "t3_b.jpg"])
+
     def test_every_other_status_is_left_alone(self):
         m = {f"t3_{s}": {"post_id": f"t3_{s}", "status": s}
              for s in ("pending_review", "approved", "archived", "rejected", "skipped")}

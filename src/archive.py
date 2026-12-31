@@ -24,7 +24,10 @@ import runlock
 from hash_index import DEFAULT_DB, record_indexed_file
 from manifest import load_manifest, save_manifest
 from shortname import (
+    canonicalize_series,
+    franchise_folder_and_def,
     is_group_routed,
+    leaves_archive,
     load_layout,
     load_series_aliases,
     load_shortname_map,
@@ -33,6 +36,7 @@ from shortname import (
     normalize_name_key,
     resolve_character,
     resolve_franchise,
+    reversed_name_variant,
 )
 
 ORIGINAL_RE = re.compile(
@@ -225,6 +229,75 @@ def _avoid_collision(dest_dir: Path, filename: str):
         n += 1
 
 
+def _setting_outside(entry, dest_dir, layout, series_aliases) -> str:
+    """Which setting sends this entry to `dest_dir`, outside the archive, and where
+    it is changed."""
+    for key, value in layout["special_folders"].items():
+        if value == dest_dir:
+            return (f"'{key}' under special_folders is '{value}'. "
+                    "Change it in layout.json.")
+
+    tag = (entry.get("franchise") or [""])[0]
+    folder, franchise_def = franchise_folder_and_def(tag, layout, series_aliases)
+    if folder is None:
+        return f"The folder is '{dest_dir}'. Change it in layout.json."
+    if leaves_archive(folder):
+        alias, target = lookup_ci(layout.get("franchise_aliases") or {},
+                                  canonicalize_series(tag, series_aliases))
+        if target is not None:
+            return (f"The franchise alias '{alias}' points to '{target}'. "
+                    "Change it in Manage > Settings > Franchise aliases.")
+        return (f"The series folder is named '{folder}'. "
+                "Change it under franchises in layout.json.")
+
+    last = dest_dir[len(folder) + 1:]
+    if last == layout.get("group_subfolder"):
+        return f"group_subfolder is '{last}'. Change it in layout.json."
+    aliases = (layout.get("character_aliases") or {}).get(folder) or {}
+    for name in entry.get("character_guess") or []:
+        for variant, target in aliases.items():
+            if target == last and normalize_name_key(variant) in (
+                    normalize_name_key(name), normalize_name_key(reversed_name_variant(name) or "")):
+                return (f"The character alias '{variant}' in {folder} points to '{target}'. "
+                        "Change it in Manage > Settings > Character aliases.")
+    return (f"The character folder in {folder} is named '{last}'. "
+            "Change it under franchises in layout.json.")
+
+
+def _wallpaper_dirs(entry, special):
+    """[(target, configured folder)] for the wallpaper copies this entry asks for."""
+    wanted = entry.get("wallpaper", "none")
+    return [(name, special[f"wallpaper_{name}"]) for name in ("pc", "phone")
+            if wanted in (name, "both")]
+
+
+def _outside_problem(entry, result, filename, layout, series_aliases) -> Optional[str]:
+    """Why this entry must not be filed: something configured leads out of the
+    archive. None when every destination, wallpaper copies included, is inside.
+    Decided on the names alone, so a slow or missing drive doesn't matter."""
+    if leaves_archive(result.dest_dir):
+        return _setting_outside(entry, result.dest_dir, layout, series_aliases)
+    if "/" in filename or "\\" in filename:
+        return (f"The shortname code '{result.filename_suffix}' can't be part of a file name. "
+                "Change it in Manage > Settings > Shortnames.")
+    special = layout["special_folders"]
+    targets = _wallpaper_dirs(entry, special)
+    for key, folder in ([("root", special["wallpaper_root"])] if targets else []) + targets:
+        if leaves_archive(folder):
+            return (f"'wallpaper_{key}' under special_folders is '{folder}'. "
+                    "Change it in layout.json, or set this image's Wallpaper to none.")
+    return None
+
+
+def _is_inside(row) -> bool:
+    """The check again, on the finished path, just before a file is written."""
+    if leaves_archive(row["dest_rel"]):
+        return False
+    root = row.get("archive_dir")
+    return root is None or Path(os.path.normpath(row["dest_path"])).is_relative_to(
+        os.path.normpath(root))
+
+
 def plan_moves(manifest: dict, layout: dict, shortname_entries: list, archive_dir: Path,
                series_aliases: Optional[dict] = None):
     """Returns (rows, skipped_status_counts). Each row is a dict describing
@@ -268,6 +341,23 @@ def plan_moves(manifest: dict, layout: dict, shortname_entries: list, archive_di
             })
             continue
 
+        wanted_filename = _dest_filename(local_path, result.filename_suffix)
+        problem = _outside_problem(entry, result, wanted_filename, layout, series_aliases)
+        if problem:
+            detail = f"This image would be filed outside the archive folder. {problem}"
+            rows.append({
+                "post_id": post_id,
+                "entry": entry,
+                "outcome": "flag",
+                "franchise": entry.get("franchise") or [],
+                "characters": entry.get("character_guess") or [],
+                "dest_display": "-",
+                "note": f"outside_archive: {detail}",
+                "flag_reason": "outside_archive",
+                "flag_detail": detail,
+            })
+            continue
+
         dest_dir = archive_dir / result.dest_dir
 
         if not dest_dir.exists():
@@ -285,7 +375,6 @@ def plan_moves(manifest: dict, layout: dict, shortname_entries: list, archive_di
             })
             continue
 
-        wanted_filename = _dest_filename(local_path, result.filename_suffix)
         dest_filename, collided = _avoid_collision(dest_dir, wanted_filename)
         dest_path = dest_dir / dest_filename
 
@@ -305,19 +394,13 @@ def plan_moves(manifest: dict, layout: dict, shortname_entries: list, archive_di
             "local_path": local_path,
             "dest_path": dest_path,
             "dest_rel": f"{result.dest_dir}/{dest_filename}",
+            "archive_dir": archive_dir,
         })
 
         # Wallpaper copies ride alongside a successful move only -- a flagged
         # or missing-file entry has no fixed archive location yet to copy
         # from, so wallpaper copying waits for a future run once it's routed.
-        wallpaper = entry.get("wallpaper", "none")
-        wallpaper_targets = []
-        if wallpaper in ("pc", "both"):
-            wallpaper_targets.append(("pc", special["wallpaper_pc"]))
-        if wallpaper in ("phone", "both"):
-            wallpaper_targets.append(("phone", special["wallpaper_phone"]))
-
-        for target_name, target_folder in wallpaper_targets:
+        for target_name, target_folder in _wallpaper_dirs(entry, special):
             wp_dir = archive_dir / special["wallpaper_root"] / target_folder
             wp_dir_rel = f"{special['wallpaper_root']}/{target_folder}"
 
@@ -356,6 +439,7 @@ def plan_moves(manifest: dict, layout: dict, shortname_entries: list, archive_di
                 "source_path": dest_path,
                 "dest_path": wp_dir / wp_filename,
                 "dest_rel": f"{wp_dir_rel}/{wp_filename}",
+                "archive_dir": archive_dir,
             })
 
     return rows, skipped_status_counts
@@ -532,9 +616,23 @@ def _apply_rows(manifest: dict, rows, progress: ApplyProgress) -> int:
     now = datetime.now(timezone.utc).isoformat()
     indexed = 0
     operations = 0
+    refused = set()  # images not moved after all; their wallpaper copies have no source
 
     for row in rows:
         entry = row["entry"]
+
+        if row["outcome"] in ("move", "copy") and (
+                row["post_id"] in refused or not _is_inside(row)):
+            if row["post_id"] not in refused:
+                print(f"  warning: {row['post_id']} was not filed: {row['dest_path']} is "
+                      "outside the archive folder.", file=sys.stderr)
+            if row["outcome"] == "move":
+                refused.add(row["post_id"])
+                entry["archive_flag"] = "outside_archive"
+                entry["archive_flag_detail"] = (
+                    f"Not filed: '{row['dest_rel']}' is outside the archive folder.")
+                entry["archive_flag_at"] = now
+            continue
 
         if row["outcome"] == "move":
             if row["dest_path"].exists():

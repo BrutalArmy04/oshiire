@@ -97,6 +97,69 @@ class AiTaggerImageOpenTest(unittest.TestCase):
         self.assertIn("model download failed", str(ctx.exception))
 
 
+class OfflineModelTest(unittest.TestCase):
+    """With the model in the cache nothing may contact Hugging Face, unless it
+    can't be loaded that way."""
+
+    def setUp(self):
+        from huggingface_hub import constants
+        self.constants = constants
+        self.before = constants.HF_HUB_OFFLINE
+        self.addCleanup(setattr, constants, "HF_HUB_OFFLINE", self.before)
+        constants.HF_HUB_OFFLINE = False
+        self.seen = []
+
+    def run_tags(self, results, cached=True, load=None):
+        results = iter(results)
+
+        def fake(image, **kwargs):
+            self.seen.append(self.constants.HF_HUB_OFFLINE)
+            result = next(results)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with mock.patch.object(ai_tagger, "get_wd14_tags", side_effect=fake), \
+                mock.patch.object(ai_tagger, "model_is_cached", return_value=cached), \
+                mock.patch.object(ai_tagger, "_load_model", side_effect=load) as loader, \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                return ai_tagger._get_tags(object()), loader
+            finally:
+                self.assertFalse(self.constants.HF_HUB_OFFLINE)  # always put back
+
+    def test_cached_is_offline_and_not_cached_is_online(self):
+        self.run_tags(["ok"])
+        self.run_tags(["ok"], cached=False)
+        self.assertEqual(self.seen, [True, False])
+
+    def test_a_model_that_cannot_load_offline_is_loaded_online(self):
+        result, _ = self.run_tags([OSError("damaged"), "ok"], load=OSError("damaged"))
+        self.assertEqual((result, self.seen), ("ok", [True, False]))
+
+    def test_an_image_or_model_run_error_does_not_go_online(self):
+        with self.assertRaisesRegex(RuntimeError, "inference"):
+            self.run_tags([RuntimeError("inference")])
+        self.assertEqual(self.seen, [True])
+
+    def test_the_constant_is_what_stops_a_request(self):
+        import huggingface_hub
+        with ai_tagger._offline(), mock.patch("socket.socket.connect", side_effect=AssertionError("network")), \
+                self.assertRaises(huggingface_hub.errors.LocalEntryNotFoundError), \
+                tempfile.TemporaryDirectory() as cache:
+            huggingface_hub.hf_hub_download("nobody/nothing", "x.bin", cache_dir=cache)
+
+    def test_the_loaders_it_calls_exist_and_take_these_arguments(self):
+        import inspect
+        for name, args in (("_get_wd14_model", ("m",)), ("_get_wd14_labels", ("m", True))):
+            inspect.signature(getattr(ai_tagger.wd14, name)).bind(*args)
+
+    def test_usage_reporting_is_off(self):
+        import os
+        self.assertEqual(os.environ["HF_HUB_DISABLE_TELEMETRY"], "1")
+        self.assertEqual(os.environ["GRADIO_ANALYTICS_ENABLED"], "False")
+
+
 class AiTaggerDedupeAndAccentsTest(unittest.TestCase):
     """Part 3 (duplicate characters) and Part 4 (accents in franchise hints)."""
 

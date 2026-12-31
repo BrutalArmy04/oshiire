@@ -17,8 +17,8 @@ one knob that decides whether any of them see real pages, and it should be
 changed in one place.
 
 This module is NOT the place for anything that isn't walled. The i.redd.it
-image downloads work fine on plain `requests`; they stay
-there. Impersonation costs a native dependency and gives them nothing.
+image downloads go through `imagefetch.py`, on `requests`.
+Impersonation costs a native dependency and gives them nothing.
 
 Deliberately separate from `useragent.py`, which is STDLIB-ONLY by contract so
 that anything can import the shared UA definition without dragging a
@@ -29,6 +29,8 @@ Reddit's etiquette guidelines ask for survives impersonation intact (verified
 on the wire), so impersonating the fingerprint does NOT mean impersonating the
 identity.
 """
+from urllib.parse import urlsplit
+
 from curl_cffi import requests as _cffi_requests
 from curl_cffi.requests.exceptions import CurlError as _CurlError
 
@@ -37,6 +39,8 @@ from curl_cffi.requests.exceptions import CurlError as _CurlError
 IMPERSONATE = "chrome"
 
 DEFAULT_TIMEOUT = 15
+
+ALLOWED_HOST = "old.reddit.com"
 
 
 class RedditFetchError(Exception):
@@ -62,6 +66,16 @@ class RedditFetchError(Exception):
         self.kind = kind or type(self).__name__
 
 
+def _is_allowed(url):
+    """https on old.reddit.com and nothing else: the login cookie goes with it."""
+    try:
+        parts = urlsplit(url)
+        return (parts.scheme == "https" and parts.netloc.lower() in
+                (ALLOWED_HOST, f"{ALLOWED_HOST}:443"))
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
 def get(url, *, headers=None, timeout=DEFAULT_TIMEOUT):
     """GET `url` over an impersonated connection, following redirects.
 
@@ -75,8 +89,12 @@ def get(url, *, headers=None, timeout=DEFAULT_TIMEOUT):
     `str`), `.text`, `.status_code` and `.headers` the callers use.
 
     Raises:
-        RedditFetchError -- any network/DNS/TLS/timeout failure.
+        RedditFetchError -- any network/DNS/TLS/timeout failure, or a `url` that
+            isn't https on old.reddit.com (nothing is sent then).
     """
+    if not _is_allowed(url):
+        raise RedditFetchError("refused: not an https address on old.reddit.com",
+                               kind="RefusedAddress")
     try:
         return _cffi_requests.get(
             url,

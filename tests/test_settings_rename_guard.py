@@ -16,6 +16,7 @@ Two layers, same harness as test_settings_config_editors.py:
     python -m unittest tests.test_settings_rename_guard
 """
 import copy
+import html
 import json
 import os
 import shutil
@@ -399,6 +400,47 @@ class SettingsRenameGuardTest(unittest.TestCase):
             "shortname": [(full, f"Value {code[1:]}") for code, full in review._sn_entries()],
         }, statuses
 
+    def _save_shortname(self, code, full, selected, label=None):
+        r = self.review
+        if label is None:
+            label = r._form_intent(selected, full, [f for _c, f in r._sn_entries()],
+                                   r.same_series_name, "shortname")[1]
+        return r.on_sn_save(code, full, selected, label)[r.sn_status_md]
+
+    def _write_shortnames(self, text):
+        self.review._sn_path().write_text(text, encoding="utf-8")
+        self.review._refresh_shortname_entries()
+
+    def test_renaming_a_shortname_keeps_its_code(self):
+        self._write_shortnames("AA = Alpha Saga\nBB = Beta Quest\n")
+        self.assertIn("Renamed", self._save_shortname("AA", "Gamma Tale", "Alpha Saga"))
+        self.assertEqual(sorted(self.review._sn_entries()), [("AA", "Gamma Tale"), ("BB", "Beta Quest")])
+
+    def test_a_code_used_by_another_entry_is_still_refused(self):
+        self._write_shortnames("AA = Alpha Saga\nBB = Beta Quest\n")
+        before = self.review._sn_path().read_bytes()
+        for full, selected in (("Gamma Tale", "Alpha Saga"), ("Gamma Tale", None), ("Alpha Saga", "Alpha Saga")):
+            with self.subTest(full=full, selected=selected):
+                self.assertIn("already used by", self._save_shortname("BB", full, selected))
+                self.assertEqual(self.review._sn_path().read_bytes(), before)
+
+    def test_unusable_codes_and_folders_are_refused(self):
+        self._write_shortnames("AA = Alpha Saga\n")
+        before = self.review._sn_path().read_bytes()
+        for code in ("../x", "a/b", "a=b", "#a"):
+            with self.subTest(code=code):
+                self.assertIn("Nothing saved", self._save_shortname(code, "Gamma Tale", None))
+        self.assertEqual(self.review._sn_path().read_bytes(), before)
+        r = self.review
+        aliases = dict(r._fa_table())
+        for folder in ("../out", "C:/x", "/x", "a//b", "a\\b", "x."):
+            with self.subTest(folder=folder):
+                status = r.on_fa_save("Brand New Tag", folder, False, None, "Save new franchise alias")[r.fa_status_md]
+                self.assertIn("Nothing saved", status)
+                self.assertEqual(r._fa_table(), aliases)
+        # A path inside the archive is allowed, part by part.
+        self.assertIsNone(r.folder_path_problem("Others/Known Series"))
+
     def test_respelling_the_picked_entry_saves_the_new_spelling(self):
         for old, new in (("Pokemon", "Pokémon"), ("Pokémon", "Pokemon"),
                          ("pokemon", "Pokemon"), ("Pokemon", "Pokemon!")):
@@ -409,7 +451,7 @@ class SettingsRenameGuardTest(unittest.TestCase):
                 for panel, rows in tables.items():
                     self.assertEqual(rows, expected, panel)
                 for status in statuses:
-                    self.assertIn(new, status)
+                    self.assertIn(new, html.unescape(status))
                     self.assertIn("✅", status)
 
     def test_respelling_leaves_a_sibling_spelling_alone(self):

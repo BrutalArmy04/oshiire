@@ -39,7 +39,6 @@ import datahome
 import fsutil
 from hash_index import compute_phash, hamming, _configure_pillow
 from manifest import load_manifest, save_manifest
-from useragent import build_user_agent
 
 # Shipped reference data, so it lives with the app files, not in the data root
 # (the cwd). In a git checkout both are the same folder.
@@ -217,13 +216,16 @@ def _sweep(reject: bool) -> None:
 def _load_image_bytes(source: str) -> bytes:
     """Bytes for a URL (http/https) or a local file path."""
     if source.startswith(("http://", "https://")):
-        # `requests` stays deferred: it is the only network dependency here, and
+        # `imagefetch` stays deferred: it is the only network dependency here, and
         # the check_image path (which every backfill run uses) needs none of it.
-        import requests
+        import tempfile
 
-        resp = requests.get(source, headers={"User-Agent": build_user_agent()}, timeout=30)
-        resp.raise_for_status()
-        return resp.content
+        from imagefetch import download_image
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "image"
+            download_image(source, path)
+            return path.read_bytes()
     return Path(source).read_bytes()
 
 

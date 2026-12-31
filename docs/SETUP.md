@@ -505,7 +505,8 @@ stops the server (then you can close the tab); in window mode, closing the windo
 quits. **Closing the browser tab is fine** — you needn't Quit first: the server
 keeps running in the background but **stops itself after 10 idle minutes** (never
 while a job is running). A **second double-click** while it's running never
-starts a second copy — in browser mode it opens another tab at the running one,
+starts a second copy — in browser mode it opens another tab at the running one
+(or none, if that one is still starting and about to open its own),
 and otherwise (or in window mode) it shows a small window offering **Open it**
 (reopen the running Oshiire) or **Stop it and start fresh** (stop the background
 instance — it warns first if a job might be running — and start over).
@@ -525,7 +526,9 @@ The menu, in workflow order:
   inspect those from a terminal (from source):
   `.venv-win\Scripts\python.exe src\ingest.py --list-skipped` (with
   `--retry-skipped KEY` to force a re-fetch, `--reject-skipped KEY` to close one
-  out for good).
+  out for good). A link that returns something other than an image, such as a web
+  page, is recorded as `download_failed`. Only a check of your whole saved list
+  tries failed downloads again, and it gives up on such a link after 5 tries.
 - **Backfill** (Coming in) — works through older saves from your Reddit data
   export, a batch at a time: set the batch size, and **Stop** halts at the next
   checkpoint (every finished batch is kept). It then exports the unsave
@@ -572,7 +575,8 @@ preferences in `data/settings.json` (window mode and appearance — never a
 secret). The setup window's settings in `data/config.env`. Oshiire never writes
 a `.env`. History thumbnails cache under `data/thumbs/`. The run log (useful if
 something goes wrong in window mode, where there's no console) is
-`data/oshiire.log`, rotated to `data/oshiire.prev.log`. In a git checkout all
+`data/oshiire.log`, rotated to `data/oshiire.prev.log`; your login cookie is
+hidden in it. In a git checkout all
 of `data/` is gitignored.
 
 ### Duplicate detection needs the archive index
